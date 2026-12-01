@@ -157,7 +157,8 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(options_row)
 
         option_hint = QLabel(
-            "Ускоряет YouTube при просадках: браузер переходит с QUIC на TCP."
+            "Ускоряет YouTube при просадках: переходит с QUIC на TCP. "
+            "После включения необходимо перезагрузить браузер."
         )
         option_hint.setObjectName("footer")
         option_hint.setWordWrap(True)
