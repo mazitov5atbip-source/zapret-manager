@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.3.0.7**
+**Версия: 1.4.0.0**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -16,10 +16,36 @@ Discord/YouTube и переподключается при сбоях. Живё�
 ## Правило версий
 
 Последняя цифра версии увеличивается на 1 после **каждой** правки приложения:
-`1.3.0.1` → `1.3.0.2` → `1.3.0.7` и так далее. Версия задаётся в двух местах —
+`1.3.0.1` → `1.3.0.2` → `1.4.0.0` и так далее. Версия задаётся в двух местах —
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
+
+## Что нового в 1.4.0.0
+
+- **Детект конфликтующих VPN/TUN.** Приложение находит активные адаптеры
+  `singbox-tun`/`wintun`, службы и процессы (sing-box, xray, Hiddify, WARP, OpenVPN)
+  и предупреждает — именно такие туннели ломают zapret.
+- **Самообновление менеджера.** Проверка релизов `zapret-manager` на GitHub,
+  скачивание exe с проверкой SHA-256 и перезапуск. Обновление самого zapret
+  осталось отдельным.
+- **Job Object для winws.** Если приложение упадёт, Windows сама завершит
+  `winws.exe` вместе с ним — не останется «висящего» драйвера.
+- **Отмена перебора и защита от игр.** Кнопка «Отменить перебор», подтверждение
+  перед полным перебором и автоматическая отсрочка, если активно полноэкранное
+  приложение.
+- **Стабильность.** Повтор неудачных проб в полной проверке, пауза 60 секунд между
+  переключениями стратегий.
+- **Статус сервисов.** Отдельные индикаторы Discord, YouTube, Telegram, WhatsApp,
+  Instagram под карточкой статуса.
+- **DNS-диагностика.** Сравнение системного DNS с DoH без изменения настроек;
+  предупреждение о подмене.
+- **Откат zapret.** Кнопка восстановления из резервной копии.
+- **Логи.** Фильтр по уровню, поиск, экспорт, автоочистка старых `winws-*.log`.
+- **winws2.** Поддержка `bin/winws2.exe` и `general*.bat`, которые его вызывают.
+- **Поиск и контекстное меню в таблице стратегий**, показ ошибки и копирование имени.
+- **Ремонт автозапуска.** Если exe переместили, задача Планировщика пересоздаётся.
+- **Uninstaller** `uninstall.ps1` и **onedir-сборка** `build-onedir.ps1`.
 
 ## Возможности
 
@@ -100,6 +126,18 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Build
 «Автозапуск вместе с Windows» — задача Планировщика стартует его при входе
 с правами администратора, без окна UAC.
 
+## Удаление
+
+```powershell
+cd zapret-manager
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1            # удалить всё
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1 -KeepData  # оставить config/logs
+```
+
+Скрипт останавливает приложение и `winws`, удаляет задачу автозапуска, ярлык,
+правила `ZapretManager-QUIC-*` и папку `%LOCALAPPDATA%\ZapretManager`.
+Папка zapret не затрагивается.
+
 ## Сборка в один exe
 
 ```powershell
@@ -118,6 +156,16 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -ZapretRoot "C:\путь\za
 ```
 
 Exe можно держать в любой папке: путь к zapret хранится в `config.json`.
+
+### Onedir-сборка (папка, быстрее старт)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-onedir.ps1
+```
+
+Результат: `dist\ZapretManager\ZapretManager.exe` + файлы рядом. Удобно, если
+антивирус мешает onefile-распаковке или важен быстрый старт. Установщик
+`install.ps1` рассчитан на onefile; onedir переносите папкой целиком.
 
 ## Как это работает
 
@@ -355,23 +403,30 @@ zapret-manager/
     probes.py            базовый интернет + HTTPS/TCP/видео-CDN пробы
     youtube.py           реальная загрузка видео YouTube (yt-dlp)
     quic_block.py        Force TCP: блокировка QUIC через брандмауэр
-    winws.py             запуск/остановка winws.exe, taskkill, лог процесса
+    conflicts.py         детект VPN/TUN и полноэкранного режима
+    dns_check.py         системный DNS против DoH (диагностика)
+    winws.py             запуск winws/winws2, Job Object, taskkill, лог
     controller.py        очередь задач, бенчмарк, watchdog, рейтинг
     updater.py           проверка/скачивание/установка релизов zapret
+    selfupdate.py        самообновление менеджера с GitHub
     telegram.py          разбор и проверка MTProto/SOCKS-прокси
-    version.py           версия приложения (1.3.0.7)
-    autostart.py         Планировщик заданий Windows
+    version.py           версия приложения (1.4.0.0)
+    autostart.py         Планировщик заданий Windows + ремонт задачи
     applog.py            файловый лог
   ui/
     icons.py             иконки статусов (QPainter)
+    toggle.py            переключатель ON/OFF
     window.py            окно: статус, стратегии, логи, настройки
     tray.py              трей и контекстное меню
   tools/make_icon.py     генерация assets/app.ico без зависимостей
   tools/relaunch.ps1     перезапуск с правами администратора
   ZapretManager.spec     onefile-сборка с requireAdministrator
-  version_info.txt       версия exe 1.3.0.7 (свойства файла)
-  build.ps1, build.bat   сборка
+  ZapretManagerOnedir.spec  onedir-сборка
+  version_info.txt       версия exe 1.4.0.0 (свойства файла)
+  build.ps1, build.bat   сборка onefile
+  build-onedir.ps1       сборка onedir
   install.ps1            установка в %LOCALAPPDATA% + ярлык на Рабочем столе
+  uninstall.ps1          удаление приложения, задачи, правил и данных
 ```
 
 Приложение не меняет системный прокси, DNS и hosts. Единственные сетевые запросы,

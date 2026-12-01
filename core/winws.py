@@ -22,6 +22,45 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 SERVICE_STOPPED = 1
 SERVICE_RUNNING = 4
 
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
 
 @dataclass
 class ProcessInfo:
@@ -130,7 +169,7 @@ def winws_pids() -> list[int]:
     return [
         item.pid
         for item in list_processes()
-        if item.name.lower() in ("winws.exe", "winws")
+        if item.name.lower() in ("winws.exe", "winws", "winws2.exe", "winws2")
     ]
 
 
@@ -163,10 +202,15 @@ class WinwsManager:
         self._log_path: Path | None = None
         self._service_checked = False
         self._closed = False
+        self._job = None
 
     # ------------------------------------------------------------------ paths
     @property
     def exe(self) -> Path:
+        for name in ("winws.exe", "winws2.exe"):
+            candidate = self.root / "bin" / name
+            if candidate.is_file():
+                return candidate
         return self.root / "bin" / "winws.exe"
 
     @property
@@ -234,6 +278,7 @@ class WinwsManager:
             suffix = f" ({reason})" if reason else ""
             self._log("INFO", f"Завершаю winws.exe: PID {', '.join(map(str, pids))}{suffix}")
             _run_hidden(["taskkill", "/F", "/IM", "winws.exe", "/T"])
+            _run_hidden(["taskkill", "/F", "/IM", "winws2.exe", "/T"])
             for _ in range(30):
                 if not winws_pids():
                     return True
@@ -273,6 +318,7 @@ class WinwsManager:
         with self._lock:
             self._closed = True
             self._terminate_own()
+            self._close_job()
             if winws_pids():
                 self.kill_all("закрытие приложения")
 
@@ -283,13 +329,71 @@ class WinwsManager:
     def any_running(self) -> bool:
         return bool(winws_pids())
 
+    # ------------------------------------------------------------------- job
+    def _ensure_job(self):
+        if self._job:
+            return self._job
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        self._job = job
+        return job
+
+    def _assign_job(self, process: subprocess.Popen[bytes]) -> None:
+        job = self._ensure_job()
+        if not job:
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        if not kernel32.AssignProcessToJobObject(
+            job, wintypes.HANDLE(int(process._handle))
+        ):
+            self._log(
+                "DEBUG",
+                "Job Object: winws.exe не привязан "
+                f"(код {ctypes.get_last_error()}); при падении приложения процесс может остаться",
+            )
+
+    def _close_job(self) -> None:
+        if not self._job:
+            return
+        try:
+            ctypes.windll.kernel32.CloseHandle(self._job)
+        except Exception:  # noqa: BLE001
+            pass
+        self._job = None
+
     # ------------------------------------------------------------------ start
     def start(self, strategy: Strategy) -> None:
         with self._lock:
             if self._closed:
                 raise WinwsError("Приложение завершается — запуск winws.exe отменён")
-            if not self.exe.is_file():
-                raise WinwsError(f"Не найден {self.exe}")
+            executable = self.bin_dir / strategy.exe_name
+            if not executable.is_file():
+                executable = self.exe
+            if not executable.is_file():
+                raise WinwsError(f"Не найден {executable}")
             if not self.bin_dir.is_dir():
                 raise WinwsError(f"Не найдена папка {self.bin_dir}")
 
@@ -308,8 +412,8 @@ class WinwsManager:
             except OSError as exc:
                 raise WinwsError(f"Не удалось открыть лог winws: {exc}") from exc
 
-            command = [str(self.exe), *strategy.args]
-            self._log("INFO", f"Запуск стратегии «{strategy.name}»: {self.exe}")
+            command = [str(executable), *strategy.args]
+            self._log("INFO", f"Запуск стратегии «{strategy.name}»: {executable}")
             self._log("DEBUG", "Команда: " + subprocess.list2cmdline(command))
             try:
                 self._proc = subprocess.Popen(
@@ -326,6 +430,7 @@ class WinwsManager:
                 raise WinwsError(f"Не удалось запустить winws.exe: {exc}") from exc
 
             self._current = strategy
+            self._assign_job(self._proc)
             self._log(
                 "DEBUG",
                 f"winws.exe PID {self._proc.pid}, лог: {self._log_path.name}",

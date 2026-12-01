@@ -50,7 +50,7 @@ class TrayApp(QObject):
         self.tray.setContextMenu(self.menu)
 
         self.reconnect_action.triggered.connect(self.controller.reconnect)
-        self.best_action.triggered.connect(lambda: self.controller.benchmark(quick=False))
+        self.best_action.triggered.connect(self.window.start_full_benchmark)
         self.check_updates_action.triggered.connect(
             lambda: self.controller.check_updates(True)
         )

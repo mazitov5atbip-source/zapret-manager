@@ -522,4 +522,17 @@ def check_targets(
         return _http_probe(spec, seconds)
 
     results = _run_parallel(specs, timeout, runner)
+    if full:
+        labels = {(spec.name, spec.url) for spec in specs}
+        failed = [
+            spec
+            for spec, result in zip(specs, results)
+            if not result.ok and spec.url not in VIDEO_TAGS
+        ]
+        if failed:
+            retried = _run_parallel(failed, timeout, runner)
+            index = {(spec.name, spec.url): position for position, spec in enumerate(specs)}
+            for spec, result in zip(failed, retried):
+                if result.ok and (spec.name, spec.url) in labels:
+                    results[index[(spec.name, spec.url)]] = result
     return Report(results=results, base_ok=True)

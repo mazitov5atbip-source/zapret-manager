@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -49,6 +50,7 @@ class ReleaseInfo:
     zip_url: str
     size: int = 0
     published_at: str = ""
+    digest: str = ""
 
     @property
     def version(self) -> tuple[int, ...]:
@@ -136,11 +138,13 @@ def fetch_latest(timeout: float = 12.0) -> ReleaseInfo:
     # Приоритет — codeload (архив тега). Запасной — zip из релиза, если он есть.
     zip_url = CODELOAD_URL.format(tag=tag)
     size = 0
+    digest = ""
     for asset in data.get("assets") or []:
         name = str(asset.get("name") or "").lower()
         if name.endswith(".zip") and "zapret" in name:
             zip_url = str(asset.get("browser_download_url") or zip_url)
             size = int(asset.get("size") or 0)
+            digest = str(asset.get("digest") or "")
             break
 
     return ReleaseInfo(
@@ -149,6 +153,7 @@ def fetch_latest(timeout: float = 12.0) -> ReleaseInfo:
         zip_url=zip_url,
         size=size,
         published_at=str(data.get("published_at") or ""),
+        digest=digest,
     )
 
 
@@ -178,6 +183,21 @@ def download(
                     raise UpdaterError("скачанный архив слишком мал")
                 if not zipfile.is_zipfile(destination):
                     raise UpdaterError("скачанный файл не является zip")
+                digest = hashlib.sha256()
+                with destination.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(128 * 1024), b""):
+                        digest.update(chunk)
+                actual = digest.hexdigest()
+                if log:
+                    log("INFO", f"SHA-256 архива: {actual}")
+                if release.digest and url == release.zip_url:
+                    expected = release.digest.lower()
+                    if expected.startswith("sha256:"):
+                        expected = expected[7:]
+                    if actual.lower() != expected:
+                        raise UpdaterError("SHA-256 архива не совпадает с GitHub")
+                    if log:
+                        log("INFO", "SHA-256 совпадает с релизом GitHub")
                 return destination
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
@@ -296,3 +316,29 @@ def _prune_backups(backup_root: Path, keep: int = 3) -> None:
         return
     for stale in backups[keep:]:
         shutil.rmtree(stale, ignore_errors=True)
+
+def list_backups(backup_root: Path) -> list[Path]:
+    """Список резервных копий zapret, свежие сверху."""
+    try:
+        return sorted(
+            (path for path in backup_root.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return []
+
+
+def restore_backup(root: Path, backup: Path) -> list[str]:
+    """Возвращает файлы zapret из резервной копии."""
+    if not (backup / "bin" / "winws.exe").is_file() and not (
+        backup / "bin" / "winws2.exe"
+    ).is_file():
+        raise UpdaterError(f"В резервной копии нет bin\\winws.exe: {backup}")
+    if not list(backup.glob("general*.bat")):
+        raise UpdaterError(f"В резервной копии нет general*.bat: {backup}")
+    try:
+        shutil.copytree(backup, root, dirs_exist_ok=True)
+    except OSError as exc:
+        raise UpdaterError(f"Не удалось восстановить резервную копию: {exc}") from exc
+    return [f"Восстановлено из резервной копии: {backup}"]

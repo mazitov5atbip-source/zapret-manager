@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,10 +19,53 @@ def _run(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
             timeout=timeout,
             creationflags=CREATE_NO_WINDOW,
         )
-        output = (completed.stdout or b"") + (completed.stderr or b"")
-        return completed.returncode, output.decode("cp866", errors="replace").strip()
+        raw = (completed.stdout or b"") + (completed.stderr or b"")
+        if raw.startswith(b"\xff\xfe"):
+            text = raw.decode("utf-16", errors="replace")
+        elif raw.startswith(b"\xef\xbb\xbf"):
+            text = raw.decode("utf-8-sig", errors="replace")
+        else:
+            text = raw.decode("cp866", errors="replace")
+        return completed.returncode, text.strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return -1, str(exc)
+
+
+def _normalize(command: str) -> str:
+    text = command.strip().replace('"', "").replace("/", "\\")
+    text = re.sub(r"\s+", " ", text)
+    return text.casefold()
+
+
+def current_target() -> str:
+    code, output = _run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], timeout=15)
+    if code != 0:
+        return ""
+    command = re.search(r"<Command>(.*?)</Command>", output, re.S)
+    arguments = re.search(r"<Arguments>(.*?)</Arguments>", output, re.S)
+    if not command:
+        return ""
+    parts = [command.group(1)]
+    if arguments:
+        parts.append(arguments.group(1))
+    return " ".join(parts)
+
+
+def is_current() -> bool:
+    """Совпадает ли задача с текущим путём exe (после переезда/обновления)."""
+    if not is_enabled():
+        return False
+    target = current_target()
+    if not target:
+        return False
+    return _normalize(target) == _normalize(_command_line())
+
+
+def repair_if_needed() -> tuple[bool, str]:
+    """Пересоздаёт задачу, если она указывает на старый путь."""
+    if is_current():
+        return True, "Автозапуск актуален"
+    return enable()
 
 
 def executable_path() -> Path:

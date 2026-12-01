@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, paths, probes, quic_block, service_lists, telegram, updater
+from . import autostart, conflicts, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
 from .applog import FileLogger
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -69,6 +69,9 @@ class Controller(QObject):
     update_available = pyqtSignal(object)  # {"tag","local","page_url"} или None
     zapret_version_changed = pyqtSignal(str)
     telegram_status = pyqtSignal(str, str)  # level, message
+    services_changed = pyqtSignal(object)  # {"discord": bool, ...}
+    manager_update_available = pyqtSignal(object)
+    quit_requested = pyqtSignal()
 
     def __init__(self, config: Config, root: Path | None) -> None:
         super().__init__()
@@ -93,8 +96,12 @@ class Controller(QObject):
         self._last_watchdog_tick = 0.0
         self._watchdog_round = 0
         self._video_fail_streak = 0
+        self._last_conflict_check = 0.0
+        self._conflict_seen: set[str] = set()
+        self._last_switch_at = 0.0
         self._shutdown_done = False
         self.latest_release: updater.ReleaseInfo | None = None
+        self.manager_release: selfupdate.ManagerRelease | None = None
         self._update_thread: threading.Thread | None = None
 
         if root is not None and not self.config.zapret_version:
@@ -175,6 +182,7 @@ class Controller(QObject):
 
         self._cancel.clear()
         self._submit("startup", self._job_startup)
+        self._submit("dns", self._job_check_dns, dedupe=True)
 
     def shutdown(self) -> None:
         if self._shutdown_done:
@@ -284,6 +292,10 @@ class Controller(QObject):
         self._cancel.clear()
         self._submit("benchmark", lambda: self._job_benchmark(use_quick, "вручную"))
 
+    def cancel_benchmark(self) -> None:
+        self._cancel.set()
+        self._log("WARN", "Перебор отменён пользователем")
+
     def reconnect(self) -> None:
         self._cancel.clear()
         self._submit("switch", self._job_reconnect, dedupe=True)
@@ -336,6 +348,43 @@ class Controller(QObject):
 
     def install_update(self) -> None:
         self._submit("update-install", self._job_install_update, dedupe=True)
+
+    def check_manager_updates(self, manual: bool = True) -> None:
+        self._submit(
+            "manager-check",
+            lambda: self._job_check_manager(manual),
+            dedupe=not manual,
+        )
+
+    def install_manager_update(self) -> None:
+        self._submit("manager-install", self._job_install_manager, dedupe=True)
+
+    def restore_backup(self) -> None:
+        self._submit("restore", self._job_restore_backup, dedupe=True)
+
+    def _job_restore_backup(self) -> None:
+        if self.root is None or self._stop.is_set():
+            return
+        backups = updater.list_backups(paths.data_dir() / "backup")
+        if not backups:
+            self._log("WARN", "Резервных копий zapret не найдено")
+            self._notify("warning", "Zapret Manager", "Резервных копий zapret не найдено")
+            return
+        self._cancel.clear()
+        self._set_status(STATUS_TESTING, "Восстановление резервной копии zapret…")
+        self.winws.kill_all("восстановление резервной копии")
+        try:
+            messages = updater.restore_backup(self.root, backups[0])
+        except Exception as exc:  # noqa: BLE001
+            self._log("ERROR", f"Восстановление не удалось: {exc}")
+            self._set_status(STATUS_ERROR, f"Восстановление не удалось: {exc}")
+            return
+        for message in messages:
+            self._log("INFO", message)
+        self.rescan()
+        self._prepare_lists()
+        self._notify("info", "Zapret Manager", "Резервная копия zapret восстановлена")
+        self._job_benchmark(self.config.settings.quick_search, "восстановление копии")
 
     def check_telegram_proxy(self, text: str | None = None) -> None:
         value = self.config.telegram_proxy if text is None else text
@@ -461,12 +510,23 @@ class Controller(QObject):
         missing = self._missing_services(report)
         return (" · нет: " + ", ".join(missing)) if missing else ""
 
+    def _publish_services(self, report: probes.Report | None) -> None:
+        if report is None:
+            return
+        groups: dict[str, bool] = {}
+        for group in ("discord", "youtube", "telegram", "whatsapp", "instagram"):
+            items = [item for item in report.results if item.group == group]
+            if items:
+                groups[group] = any(item.ok for item in items)
+        self.services_changed.emit(groups)
+
     def _activate(self, strategy: Strategy, report: probes.Report | None = None) -> None:
         self.current = strategy
         self.config.last_strategy = strategy.key
         self._fail_streak = 0
         self._video_fail_streak = 0
         self._retry_at = 0.0
+        self._last_switch_at = time.monotonic()
         self.strategy_changed.emit(strategy.name)
         detail = STATUS_LABELS[STATUS_ACTIVE]
         if report is not None:
@@ -480,6 +540,7 @@ class Controller(QObject):
                         "(Настройки → Telegram)"
                     )
                 self._log("WARN", "Недоступны: " + ", ".join(missing) + " — " + hint)
+            self._publish_services(report)
         self._set_status(STATUS_ACTIVE, detail)
 
     def _check_running(self) -> bool:
@@ -562,7 +623,66 @@ class Controller(QObject):
             self._log("INFO", message)
 
     def _apply_force_tcp(self) -> None:
+        browsers = quic_block.detect_browsers()
+        if browsers:
+            self._log(
+                "DEBUG",
+                "Force TCP: браузеры — " + ", ".join(name for name, _ in browsers),
+            )
         quic_block.apply(self.config.settings.force_tcp, self._log)
+
+    def _prune_winws_logs(self) -> None:
+        try:
+            logs = paths.logs_dir()
+            cutoff = time.time() - 14 * 86400
+            files = sorted(
+                logs.glob("winws-*.log"),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+            for index, path in enumerate(files):
+                try:
+                    stat = path.stat()
+                    if (
+                        index >= 100
+                        or stat.st_mtime < cutoff
+                        or stat.st_size > 50 * 1024 * 1024
+                    ):
+                        path.unlink()
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    def _job_check_dns(self) -> None:
+        try:
+            results = dns_check.check(5.0)
+        except Exception as exc:  # noqa: BLE001
+            self._log("DEBUG", f"DNS-проверка пропущена: {exc}")
+            return
+        messages = dns_check.warnings(results)
+        if messages:
+            for message in messages:
+                self._log("WARN", f"DNS: {message}")
+            self._notify("warning", "Zapret Manager", f"DNS: {messages[0]}")
+        else:
+            self._log("DEBUG", "DNS: подмены не обнаружено")
+
+    def _job_check_conflicts(self) -> None:
+        items = conflicts.detect()
+        messages = {message for level, message in items if level == "warn"}
+        new = messages - self._conflict_seen
+        for message in sorted(new):
+            self._log("WARN", f"Конфликт сети: {message}")
+        if new:
+            first = sorted(new)[0]
+            self._notify(
+                "warning",
+                "Zapret Manager",
+                f"Обнаружен сторонний VPN/TUN: {first}. Остановите его для стабильной работы.",
+            )
+        self._conflict_seen = messages
+        self._last_conflict_check = time.monotonic()
 
     def _job_startup(self) -> None:
         if self.root is None or not self.strategies:
@@ -574,7 +694,12 @@ class Controller(QObject):
         self.winws.stop_conflicting_service()
         self.winws.kill_all("запуск приложения")
         self._prepare_lists()
+        self._prune_winws_logs()
         self._apply_force_tcp()
+        self._job_check_conflicts()
+        if self.config.settings.autostart:
+            ok, message = autostart.repair_if_needed()
+            self._log("INFO" if ok else "WARN", f"Автозапуск: {message}")
 
         last = self._strategy_by_key(self.config.last_strategy)
         if last is not None:
@@ -590,6 +715,20 @@ class Controller(QObject):
             self._set_status(STATUS_ERROR, "Нет доступных стратегий general*.bat")
             return
         if self._stop.is_set():
+            return
+
+        if reason != "старт" and conflicts.is_fullscreen():
+            self._log(
+                "WARN",
+                "Перебор отложен: обнаружен полноэкранный режим/игра. "
+                "Повтор через 5 минут.",
+            )
+            self._retry_at = time.monotonic() + 300
+            self._notify(
+                "info",
+                "Zapret Manager",
+                "Перебор отложен: игра в полноэкранном режиме",
+            )
             return
 
         settings = self.config.settings
@@ -681,6 +820,9 @@ class Controller(QObject):
                     self.winws.stop()
 
         if self._stop.is_set() or self._cancel.is_set():
+            if self._cancel.is_set() and not self._stop.is_set():
+                self.winws.stop()
+                self._set_status(STATUS_STOPPED, "Перебор отменён")
             return
 
         working.sort(key=lambda item: item[1].score, reverse=True)
@@ -757,6 +899,7 @@ class Controller(QObject):
         )
         ok = report.ok(self.config.settings.min_success_rate)
         self._record(strategy, report, ok)
+        self._publish_services(report)
         self._activate(strategy, report if ok else None)
         if ok:
             self._log("INFO", f"Вручную выбрана рабочая стратегия: {strategy.name}")
@@ -810,6 +953,9 @@ class Controller(QObject):
             self._submit(
                 "update-check", lambda: self._job_check_updates(False), dedupe=False
             )
+            self._submit(
+                "manager-check", lambda: self._job_check_manager(False), dedupe=False
+            )
         while not self._stop.is_set():
             now = datetime.now()
             target = now.replace(hour=9, minute=0, second=0, microsecond=0)
@@ -826,6 +972,9 @@ class Controller(QObject):
             if self._updates_due(daily=True):
                 self._submit(
                     "update-check", lambda: self._job_check_updates(False), dedupe=False
+                )
+                self._submit(
+                    "manager-check", lambda: self._job_check_manager(False), dedupe=False
                 )
 
     def _job_check_updates(self, manual: bool) -> None:
@@ -933,6 +1082,77 @@ class Controller(QObject):
             self.config.settings.quick_search, f"обновление {release.tag}"
         )
 
+    def _job_check_manager(self, manual: bool) -> None:
+        self._log("INFO", "Проверка обновлений Zapret Manager на GitHub…")
+        try:
+            release = selfupdate.fetch_latest()
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARN", f"Обновление менеджера: {exc}")
+            if manual:
+                self._notify("warning", "Zapret Manager", f"Проверка не удалась: {exc}")
+            return
+        if not updater.is_newer(release.tag, APP_VERSION):
+            self.manager_release = None
+            self.manager_update_available.emit(None)
+            self._log("INFO", f"Менеджер обновлён: {APP_VERSION} (на GitHub {release.tag})")
+            if manual:
+                self._notify(
+                    "info",
+                    "Zapret Manager",
+                    f"Обновлений менеджера нет: {APP_VERSION}",
+                )
+            return
+        self.manager_release = release
+        self._log(
+            "INFO",
+            f"Доступно обновление менеджера: {APP_VERSION} → {release.tag}",
+        )
+        self.manager_update_available.emit(
+            {"tag": release.tag, "page_url": release.page_url}
+        )
+        self._notify(
+            "info",
+            "Zapret Manager",
+            f"Доступна новая версия менеджера: {release.tag}",
+        )
+
+    def _job_install_manager(self) -> None:
+        release = self.manager_release
+        if release is None:
+            try:
+                release = selfupdate.fetch_latest()
+            except Exception as exc:  # noqa: BLE001
+                self._log("ERROR", f"Обновление менеджера: {exc}")
+                return
+        if not updater.is_newer(release.tag, APP_VERSION):
+            self._log("INFO", "Обновление менеджера не требуется")
+            return
+        if not selfupdate.can_update():
+            self._log(
+                "WARN",
+                "Самообновление доступно только для установленного exe, не из исходников",
+            )
+            self._notify(
+                "warning",
+                "Zapret Manager",
+                "Самообновление работает только для установленного exe",
+            )
+            return
+        destination = (
+            paths.data_dir() / "updates" / f"ZapretManager-{release.tag}.exe"
+        )
+        self._set_status(STATUS_TESTING, f"Обновление менеджера до {release.tag}…")
+        try:
+            selfupdate.download(release, destination, self._log)
+            selfupdate.launch_update(destination, selfupdate.target_executable())
+        except Exception as exc:  # noqa: BLE001
+            self._log("ERROR", f"Не удалось скачать менеджер: {exc}")
+            self._set_status(STATUS_ERROR, f"Обновление менеджера: {exc}")
+            self._notify("error", "Zapret Manager", f"Обновление не удалось: {exc}")
+            return
+        self._log("INFO", "Перезапуск для установки новой версии менеджера…")
+        self.quit_requested.emit()
+
     # ---------------------------------------------------------------- watchdog
     def _watchdog_loop(self) -> None:
         while not self._stop.wait(2.0):
@@ -954,6 +1174,8 @@ class Controller(QObject):
     def _job_watchdog(self) -> None:
         if self._stop.is_set():
             return
+        if time.monotonic() - self._last_conflict_check > 300:
+            self._job_check_conflicts()
         settings = self.config.settings
         if not settings.watchdog_enabled:
             return
@@ -1027,6 +1249,7 @@ class Controller(QObject):
             if self._fail_streak:
                 self._log("INFO", "Соединение восстановилось")
             self._fail_streak = 0
+            self._publish_services(report)
             self._set_status(
                 STATUS_ACTIVE,
                 f"Обход работает · {report.summary()}{self._service_note(report)}",
@@ -1050,6 +1273,13 @@ class Controller(QObject):
 
     def _handle_failure(self, reason: str) -> None:
         if self._stop.is_set():
+            return
+        if time.monotonic() - self._last_switch_at < 60:
+            self._log(
+                "WARN",
+                "Переключение отложено на минуту: недавно уже меняли стратегию",
+            )
+            self._retry_at = time.monotonic() + 60
             return
         self._log("WARN", f"Сбой обхода: {reason}")
         self._set_status(STATUS_RECONNECTING, "Ищу лучшую рабочую стратегию…")

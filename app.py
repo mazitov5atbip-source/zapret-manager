@@ -85,7 +85,8 @@ def _diagnostics(root_arg: str | None, list_only: bool) -> int:
                 _emit(f"  ! {warning}")
         return 0
 
-    _emit(f"winws.exe   : {'есть' if (root / 'bin' / 'winws.exe').is_file() else 'НЕТ'}")
+    has_exe = (root / "bin" / "winws.exe").is_file() or (root / "bin" / "winws2.exe").is_file()
+    _emit(f"winws.exe   : {'есть' if has_exe else 'НЕТ'}")
     base = probes.base_internet_ok()
     _emit(f"интернет    : {'есть' if base else 'НЕТ'} (TCP 1.1.1.1/8.8.8.8)")
     if base:
@@ -261,6 +262,10 @@ QLabel#optionState {
     font-size: 9pt;
     font-weight: 700;
     color: #64748b;
+}
+QLabel#servicePill {
+    font-size: 8pt;
+    font-weight: 600;
 }
 QLabel#footer {
     color: #64748b;

@@ -9,7 +9,9 @@ from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -20,6 +22,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -33,7 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import paths, telegram
+from core import paths, telegram, updater
 from core.controller import (
     STATUS_ACTIVE,
     STATUS_ERROR,
@@ -59,6 +62,7 @@ class MainWindow(QMainWindow):
         self.controller = controller
         self._allow_close = False
         self._tray_hint_shown = False
+        self._log_lines: list[tuple[str, str]] = []
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — обход DPI")
         self.setWindowIcon(tray_icon)
@@ -119,6 +123,27 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(card)
 
+        self.service_labels: dict[str, QLabel] = {}
+        services_row = QHBoxLayout()
+        services_row.setSpacing(6)
+        for key, title in (
+            ("discord", "Discord"),
+            ("youtube", "YouTube"),
+            ("telegram", "Telegram"),
+            ("whatsapp", "WhatsApp"),
+            ("instagram", "Instagram"),
+        ):
+            pill = QLabel(title)
+            pill.setObjectName("servicePill")
+            pill.setToolTip(f"{title}: нет данных")
+            pill.setStyleSheet(
+                "color:#94a3b8; background:#f1f5f9; border-radius:9px; padding:3px 9px;"
+            )
+            self.service_labels[key] = pill
+            services_row.addWidget(pill)
+        services_row.addStretch(1)
+        root_layout.addLayout(services_row)
+
         # --- кнопки
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -127,11 +152,14 @@ class MainWindow(QMainWindow):
         self.bench_button.setToolTip("Полный перебор всех general*.bat с выбором лучшей")
         self.reconnect_button = QPushButton("Переподключить")
         self.stop_button = QPushButton("Остановить обход")
+        self.cancel_button = QPushButton("Отменить перебор")
+        self.cancel_button.hide()
         self.rescan_button = QPushButton("Обновить список")
         for button in (
             self.bench_button,
             self.reconnect_button,
             self.stop_button,
+            self.cancel_button,
             self.rescan_button,
         ):
             buttons.addWidget(button)
@@ -192,6 +220,14 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
+        find_row = QHBoxLayout()
+        find_row.setSpacing(6)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Поиск по стратегии или статусу…")
+        self.search_edit.setClearButtonEnabled(True)
+        find_row.addWidget(self.search_edit, 1)
+        layout.addLayout(find_row)
+
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
             ["Стратегия", "Статус", "Успех", "Задержка", "Оценка", "Проверена"]
@@ -207,6 +243,7 @@ class MainWindow(QMainWindow):
         for column in range(1, 6):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setColumnWidth(0, 320)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         layout.addWidget(self.table, 1)
 
         row = QHBoxLayout()
@@ -229,7 +266,17 @@ class MainWindow(QMainWindow):
         top = QHBoxLayout()
         open_logs = QPushButton("Открыть папку логов")
         clear_button = QPushButton("Очистить окно")
+        export_button = QPushButton("Экспорт…")
+        self.log_level = QComboBox()
+        self.log_level.addItems(["Все", "INFO", "WARN", "ERROR", "DEBUG"])
+        self.log_search = QLineEdit()
+        self.log_search.setPlaceholderText("Поиск в логе…")
+        self.log_search.setClearButtonEnabled(True)
+        self.log_search.setMaximumWidth(240)
         top.addWidget(open_logs)
+        top.addWidget(export_button)
+        top.addWidget(self.log_level)
+        top.addWidget(self.log_search)
         top.addWidget(clear_button)
         top.addStretch(1)
         layout.addLayout(top)
@@ -244,7 +291,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.log_view, 1)
 
         open_logs.clicked.connect(self._open_logs_folder)
-        clear_button.clicked.connect(self.log_view.clear)
+        export_button.clicked.connect(self._export_logs)
+        clear_button.clicked.connect(self._clear_logs)
+        self.log_level.currentIndexChanged.connect(self._render_logs)
+        self.log_search.textChanged.connect(self._render_logs)
         return widget
 
     def _build_settings_tab(self) -> QWidget:
@@ -349,8 +399,21 @@ class MainWindow(QMainWindow):
         self.install_update_button = QPushButton("Обновить zapret")
         self.install_update_button.setObjectName("primary")
         self.install_update_button.hide()
+        self.manager_check_button = QPushButton("Проверить менеджер")
+        self.manager_update_button = QPushButton("Обновить менеджер")
+        self.manager_update_button.setObjectName("primary")
+        self.manager_update_button.hide()
+        self.restore_button = QPushButton("Откатить zapret")
+        self.restore_button.setToolTip(
+            "Восстановить предыдущую версию zapret из резервной копии"
+        )
+        if not updater.list_backups(paths.data_dir() / "backup"):
+            self.restore_button.hide()
         updates_row.addWidget(self.check_updates_button)
         updates_row.addWidget(self.install_update_button)
+        updates_row.addWidget(self.manager_check_button)
+        updates_row.addWidget(self.manager_update_button)
+        updates_row.addWidget(self.restore_button)
         updates_row.addStretch(1)
         updates_layout.addLayout(updates_row)
 
@@ -428,6 +491,13 @@ class MainWindow(QMainWindow):
             lambda: self.controller.check_updates(True)
         )
         self.install_update_button.clicked.connect(self.controller.install_update)
+        self.manager_check_button.clicked.connect(
+            lambda: self.controller.check_manager_updates(True)
+        )
+        self.manager_update_button.clicked.connect(
+            self.controller.install_manager_update
+        )
+        self.restore_button.clicked.connect(self._restore_zapret)
         self.telegram_proxy_edit.editingFinished.connect(self._save_telegram_proxy)
         self.telegram_check_button.clicked.connect(
             lambda: self.controller.check_telegram_proxy(
@@ -446,13 +516,16 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- signals
     def _connect_signals(self) -> None:
-        self.bench_button.clicked.connect(self.controller.benchmark)
+        self.bench_button.clicked.connect(self.start_full_benchmark)
         self.reconnect_button.clicked.connect(self.controller.reconnect)
         self.stop_button.clicked.connect(self.controller.stop_bypass)
+        self.cancel_button.clicked.connect(self.controller.cancel_benchmark)
         self.rescan_button.clicked.connect(self.controller.rescan)
         self.apply_button.clicked.connect(self._apply_selected)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self._apply_selected())
+        self.table.customContextMenuRequested.connect(self._table_menu)
+        self.search_edit.textChanged.connect(self._filter_table)
 
         self.controller.log_line.connect(self._append_log)
         self.controller.status_changed.connect(self._update_status)
@@ -480,6 +553,13 @@ class MainWindow(QMainWindow):
         self.controller.update_available.connect(self._on_update_available)
         self.controller.zapret_version_changed.connect(self._on_zapret_version)
         self.controller.telegram_status.connect(self._on_telegram_status)
+        self.controller.services_changed.connect(self._update_services)
+        self.controller.manager_update_available.connect(self._on_manager_update)
+        self.controller.quit_requested.connect(
+            lambda: QApplication.instance().quit()
+            if QApplication.instance() is not None
+            else None
+        )
 
     # ---------------------------------------------------------------- helpers
     def _load_settings(self) -> None:
@@ -568,10 +648,36 @@ class MainWindow(QMainWindow):
             )
             self.install_update_button.hide()
 
+    def _on_manager_update(self, info: object) -> None:
+        if isinstance(info, dict) and info.get("tag"):
+            tag = str(info["tag"])
+            self.manager_update_button.setText(f"Обновить менеджер до {tag}")
+            self.manager_update_button.show()
+        else:
+            self.manager_update_button.hide()
+
     def _on_zapret_version(self, version: str) -> None:
         self.zapret_version_label.setText(
             f"Установленная версия zapret: {version or 'неизвестно'}"
         )
+
+    def _restore_zapret(self) -> None:
+        backups = updater.list_backups(paths.data_dir() / "backup")
+        if not backups:
+            QMessageBox.information(
+                self, "Откат zapret", "Резервных копий пока нет."
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Откат zapret",
+            f"Восстановить резервную копию «{backups[0].name}»?\n"
+            "Текущие файлы zapret будут заменены.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.controller.restore_backup()
 
     def _save_telegram_proxy(self) -> None:
         value = self.telegram_proxy_edit.text().strip()
@@ -613,6 +719,34 @@ class MainWindow(QMainWindow):
         self.settings_scroll.ensureWidgetVisible(self.telegram_box)
         self.telegram_proxy_edit.setFocus()
 
+    def _update_services(self, groups: object) -> None:
+        data = groups if isinstance(groups, dict) else {}
+        for key, label in self.service_labels.items():
+            state = data.get(key)
+            if state is None:
+                color, background, text = "#94a3b8", "#f1f5f9", "нет данных"
+            elif state:
+                color, background, text = "#15803d", "#dcfce7", "доступен"
+            else:
+                color, background, text = "#b91c1c", "#fee2e2", "недоступен"
+            label.setStyleSheet(
+                f"color:{color}; background:{background}; "
+                "border-radius:9px; padding:3px 9px;"
+            )
+            label.setToolTip(f"{label.text()}: {text}")
+
+    def start_full_benchmark(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Полный перебор",
+            "Полный перебор перезапустит winws.exe для каждой стратегии "
+            "и может прервать соединение на несколько минут.\nПродолжить?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.controller.benchmark(quick=False)
+
     def _update_status(self, status: str, detail: str) -> None:
         self.status_label.setText(STATUS_LABELS.get(status, status))
         self.detail_label.setText(detail)
@@ -620,6 +754,7 @@ class MainWindow(QMainWindow):
         busy = status in ("testing", "starting", "reconnecting")
         self.bench_button.setEnabled(not busy)
         self.reconnect_button.setEnabled(not busy)
+        self.cancel_button.setVisible(status == "testing")
         if not busy:
             self.progress.hide()
         # Инлайн-стиль надёжнее QSS-селектора по свойству при смене состояния.
@@ -645,12 +780,56 @@ class MainWindow(QMainWindow):
         self.progress.setFormat(f"%v / %m — {name}")
 
     def _append_log(self, level: str, line: str) -> None:
+        self._log_lines.append((level, line))
+        if len(self._log_lines) > 5000:
+            del self._log_lines[: len(self._log_lines) - 5000]
+        if not self._log_matches(level, line):
+            return
         color = LOG_COLORS.get(level, "#111827")
         escaped = html.escape(line)
         self.log_view.appendHtml(f'<span style="color:{color}">{escaped}</span>')
         bar = self.log_view.verticalScrollBar()
         if bar.value() >= bar.maximum() - 4:
             bar.setValue(bar.maximum())
+
+    def _log_matches(self, level: str, line: str) -> bool:
+        selected = self.log_level.currentText() if hasattr(self, "log_level") else "Все"
+        if selected != "Все" and level != selected:
+            return False
+        query = self.log_search.text().strip().casefold() if hasattr(self, "log_search") else ""
+        return not query or query in line.casefold()
+
+    def _render_logs(self, *_args) -> None:
+        if not hasattr(self, "log_view"):
+            return
+        self.log_view.clear()
+        for level, line in self._log_lines:
+            if not self._log_matches(level, line):
+                continue
+            color = LOG_COLORS.get(level, "#111827")
+            self.log_view.appendHtml(
+                f'<span style="color:{color}">{html.escape(line)}</span>'
+            )
+        self.log_view.verticalScrollBar().setValue(
+            self.log_view.verticalScrollBar().maximum()
+        )
+
+    def _clear_logs(self) -> None:
+        self._log_lines.clear()
+        self.log_view.clear()
+
+    def _export_logs(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт логов", "zapret-manager.log", "LOG (*.log);;TXT (*.txt)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(line for _level, line in self._log_lines))
+            self.controller.log_message("INFO", f"Логи экспортированы: {path}")
+        except OSError as exc:
+            QMessageBox.warning(self, "Экспорт логов", str(exc))
 
     # ------------------------------------------------------------------ table
     def _refresh_table(self) -> None:
@@ -691,6 +870,40 @@ class MainWindow(QMainWindow):
                 elif row.tested_at:
                     item.setForeground(QColor("#b91c1c"))
                 self.table.setItem(index, column, item)
+        self._filter_table()
+
+    def _filter_table(self) -> None:
+        query = self.search_edit.text().strip().casefold()
+        for row in range(self.table.rowCount()):
+            name_item = self.table.item(row, 0)
+            status_item = self.table.item(row, 1)
+            name = name_item.text() if name_item else ""
+            status = status_item.text() if status_item else ""
+            error = name_item.toolTip() if name_item else ""
+            haystack = f"{name} {status} {error}".casefold()
+            self.table.setRowHidden(row, bool(query) and query not in haystack)
+
+    def _table_menu(self, position) -> None:
+        row = self.table.rowAt(position.y())
+        if row < 0:
+            return
+        self.table.selectRow(row)
+        name_item = self.table.item(row, 0)
+        if name_item is None:
+            return
+        error = name_item.toolTip()
+        menu = QMenu(self)
+        apply_action = menu.addAction("Применить стратегию")
+        error_action = menu.addAction("Показать ошибку")
+        error_action.setEnabled(bool(error))
+        copy_action = menu.addAction("Скопировать имя")
+        chosen = menu.exec(self.table.viewport().mapToGlobal(position))
+        if chosen == apply_action:
+            self._apply_selected()
+        elif chosen == error_action:
+            QMessageBox.information(self, "Ошибка стратегии", error or "Ошибок нет")
+        elif chosen == copy_action:
+            QApplication.clipboard().setText(name_item.text())
 
     def _selection_changed(self) -> None:
         self.apply_button.setEnabled(bool(self.table.selectedItems()))

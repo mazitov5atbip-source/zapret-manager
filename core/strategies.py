@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _WINWS = "winws.exe"
+_WINWS_RE = re.compile(r"winws2?\.exe", re.IGNORECASE)
 _VAR_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _UNRESOLVED_RE = re.compile(r"%.+?%")
 _NATURAL_RE = re.compile(r"(\d+)")
@@ -25,6 +26,7 @@ class Strategy:
     filename: str  # полное имя файла — ключ в config.json
     source: Path
     args: tuple[str, ...]
+    exe_name: str = "winws.exe"
     warnings: tuple[str, ...] = ()
 
     @property
@@ -174,15 +176,15 @@ def _expand(text: str, root: Path) -> tuple[str, list[str]]:
     return _VAR_RE.sub(replace_var, text), warnings
 
 
-def _extract_command(text: str) -> str | None:
+def _extract_command(text: str) -> tuple[str, str] | None:
     for line in _logical_lines(text):
         lowered = line.lower()
-        if "winws.exe" not in lowered:
+        match = _WINWS_RE.search(line)
+        if not match:
             continue
         if lowered.startswith("echo") or lowered.startswith("rem "):
             continue
-        index = lowered.index(_WINWS)
-        return line[index + len(_WINWS) :]
+        return line[match.end() :], match.group(0).lower()
     return None
 
 
@@ -192,9 +194,10 @@ def parse_strategy_file(path: Path, root: Path) -> Strategy | None:
     except OSError:
         return None
 
-    command = _extract_command(text)
-    if not command:
+    found = _extract_command(text)
+    if not found:
         return None
+    command, exe_name = found
 
     # После "winws.exe" остаётся закрывающая кавычка пути к exe: "%BIN%winws.exe"
     command = command.lstrip()
@@ -225,6 +228,7 @@ def parse_strategy_file(path: Path, root: Path) -> Strategy | None:
         filename=path.name,
         source=path,
         args=tuple(cleaned),
+        exe_name=exe_name,
         warnings=tuple(dict.fromkeys(warnings)),
     )
 

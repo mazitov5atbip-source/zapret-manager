@@ -121,7 +121,10 @@ class SingleInstance:
 
 def is_zapret_root(path: Path) -> bool:
     try:
-        return (path / "bin" / "winws.exe").is_file() and any(path.glob("general*.bat"))
+        executable = (path / "bin" / "winws.exe").is_file() or (
+            path / "bin" / "winws2.exe"
+        ).is_file()
+        return executable and any(path.glob("general*.bat"))
     except OSError:
         return False
 

@@ -47,6 +47,16 @@ def _browser_paths() -> dict[str, tuple[str, ...]]:
     }
 
 
+def detect_browsers() -> list[tuple[str, str]]:
+    """Найденные браузеры: [(имя, путь)]."""
+    found: list[tuple[str, str]] = []
+    for name, candidates in _browser_paths().items():
+        executable = next((path for path in candidates if Path(path).is_file()), None)
+        if executable:
+            found.append((name, executable))
+    return found
+
+
 def _run(arguments: list[str]) -> tuple[int, str]:
     try:
         completed = subprocess.run(
