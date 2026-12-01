@@ -216,9 +216,11 @@ def extract(archive: Path, destination: Path) -> Path:
     except (OSError, zipfile.BadZipFile) as exc:
         raise UpdaterError(f"Не удалось распаковать архив: {exc}") from exc
 
-    for candidate in destination.rglob("winws.exe"):
+    for candidate in list(destination.rglob("winws.exe")) + list(
+        destination.rglob("winws2.exe")
+    ):
         root = candidate.parent.parent
-        if (root / "bin" / "winws.exe").is_file() and list(root.glob("general*.bat")):
+        if (root / "bin" / candidate.name).is_file() and list(root.glob("general*.bat")):
             return root
     raise UpdaterError("В архиве нет bin/winws.exe и general*.bat")
 
@@ -247,6 +249,46 @@ def _merge_user_file(path: Path, previous: list[str]) -> None:
         handle.write("\n".join(extra) + "\n")
 
 
+def _files_equal(left: Path, right: Path) -> bool:
+    """Одинаковые ли файлы (по содержимому)."""
+    try:
+        if left.stat().st_size != right.stat().st_size:
+            return False
+        with left.open("rb") as first, right.open("rb") as second:
+            while True:
+                chunk = first.read(128 * 1024)
+                if chunk != second.read(128 * 1024):
+                    return False
+                if not chunk:
+                    return True
+    except OSError:
+        return False
+
+
+def _copy_file(
+    source: Path,
+    target: Path,
+    log: Callable[[str, str], None] | None = None,
+    attempts: int = 30,
+) -> None:
+    """Копирует файл, пережидая блокировку (WinDivert64.sys держит драйвер)."""
+    last_error: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            shutil.copy2(source, target)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            if log and attempt == 0:
+                log("WARN", f"Файл занят, ждём освобождения: {target.name}")
+        except OSError as exc:
+            raise UpdaterError(f"Не удалось скопировать {target.name}: {exc}") from exc
+        time.sleep(0.5)
+    raise UpdaterError(
+        f"Файл занят другим процессом: {target}"
+    ) from last_error
+
+
 def install_release(
     root: Path,
     source: Path,
@@ -255,7 +297,10 @@ def install_release(
 ) -> tuple[Path, list[str]]:
     """Устанавливает новую версию поверх root, сохраняя пользовательские списки."""
     messages: list[str] = []
-    if not (source / "bin" / "winws.exe").is_file():
+    executable = (source / "bin" / "winws.exe").is_file() or (
+        source / "bin" / "winws2.exe"
+    ).is_file()
+    if not executable:
         raise UpdaterError("В новой версии нет bin/winws.exe")
     if not list(source.glob("general*.bat")):
         raise UpdaterError("В новой версии нет general*.bat")
@@ -275,16 +320,43 @@ def install_release(
     game_filter = root / "utils" / "game_filter.enabled"
     game_filter_data = game_filter.read_bytes() if game_filter.is_file() else None
 
+    copied = 0
     try:
+        for item in source.rglob("*"):
+            relative = item.relative_to(source)
+            target = root / relative
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and _files_equal(item, target):
+                continue
+            _copy_file(item, target, log)
+            copied += 1
+        source_bats = {item.name.lower() for item in source.glob("general*.bat")}
         for stale in root.glob("general*.bat"):
-            try:
-                stale.unlink()
-            except OSError:
-                pass
-        shutil.copytree(source, root, dirs_exist_ok=True)
+            if stale.name.lower() not in source_bats:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+    except UpdaterError as exc:
+        if log:
+            log("ERROR", f"Установка не удалась, файлы в резервной копии: {exc}")
+        try:
+            shutil.copytree(backup, root, dirs_exist_ok=True)
+            messages.append("Выполнен откат из резервной копии")
+        except OSError:
+            pass
+        raise
     except OSError as exc:
         if log:
             log("ERROR", f"Установка не удалась, файлы в резервной копии: {exc}")
+        try:
+            shutil.copytree(backup, root, dirs_exist_ok=True)
+            messages.append("Выполнен откат из резервной копии")
+        except OSError:
+            pass
         raise UpdaterError(f"Не удалось установить файлы: {exc}") from exc
 
     for name, previous in preserved_lists.items():
@@ -300,7 +372,7 @@ def install_release(
         except OSError:
             pass
 
-    messages.append(f"Установлено файлов: {sum(1 for _ in source.rglob('*') if _.is_file())}")
+    messages.append(f"Обновлено файлов: {copied}")
     _prune_backups(backup_root)
     return backup, messages
 

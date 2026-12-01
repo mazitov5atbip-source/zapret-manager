@@ -359,6 +359,81 @@ class Controller(QObject):
     def install_manager_update(self) -> None:
         self._submit("manager-install", self._job_install_manager, dedupe=True)
 
+    def update_all(self) -> None:
+        """Проверить и обновить zapret, затем сам Zapret Manager."""
+        self._submit("update-all", self._job_update_all, dedupe=True)
+
+    def _job_update_all(self) -> None:
+        if self._stop.is_set():
+            return
+        zapret_updated = False
+        if self.root is None:
+            self._log("WARN", "Обновление: папка zapret не найдена — пропускаю")
+        else:
+            try:
+                release = updater.fetch_latest()
+            except Exception as exc:  # noqa: BLE001
+                self._log("WARN", f"Обновление: не удалось проверить zapret: {exc}")
+            else:
+                if updater.is_newer(release.tag, self.zapret_version):
+                    self.latest_release = release
+                    self._log(
+                        "INFO",
+                        f"Обновление zapret: {self.zapret_version or '—'} → {release.tag}",
+                    )
+                    zapret_updated = self._job_install_update(
+                        release.tag, benchmark=False
+                    )
+                else:
+                    self._log(
+                        "INFO",
+                        f"zapret обновлён: {self.zapret_version or 'неизвестно'} "
+                        f"(на GitHub {release.tag})",
+                    )
+
+        try:
+            manager = selfupdate.fetch_latest()
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARN", f"Обновление менеджера: {exc}")
+            if not zapret_updated:
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    f"Проверка обновлений не удалась: {exc}",
+                )
+            return
+        if not updater.is_newer(manager.tag, APP_VERSION):
+            self.manager_release = None
+            self.manager_update_available.emit(None)
+            self._log("INFO", f"Менеджер обновлён: {APP_VERSION} (на GitHub {manager.tag})")
+            if not zapret_updated:
+                self._notify(
+                    "info",
+                    "Zapret Manager",
+                    f"Обновлений нет: {APP_VERSION}",
+                )
+            return
+        self.manager_release = manager
+        self._log(
+            "INFO",
+            f"Доступно обновление менеджера: {APP_VERSION} → {manager.tag}",
+        )
+        self.manager_update_available.emit(
+            {"tag": manager.tag, "page_url": manager.page_url}
+        )
+        if not selfupdate.can_update():
+            self._notify(
+                "warning",
+                "Zapret Manager",
+                f"Менеджер {manager.tag} доступен, но самообновление работает "
+                "только для установленного exe",
+            )
+            return
+        self._notify(
+            "info", "Zapret Manager", f"Обновляю менеджер до {manager.tag}…"
+        )
+        self._job_install_manager()
+
     def restore_backup(self) -> None:
         self._submit("restore", self._job_restore_backup, dedupe=True)
 
@@ -1029,9 +1104,11 @@ class Controller(QObject):
                 f"Обновлений нет: zapret {release.tag} — последняя версия",
             )
 
-    def _job_install_update(self, tag: str | None = None) -> None:
+    def _job_install_update(
+        self, tag: str | None = None, benchmark: bool = True
+    ) -> bool:
         if self.root is None or self._stop.is_set():
-            return
+            return False
         release = self.latest_release
         if release is None or (tag and release.tag != tag):
             try:
@@ -1039,15 +1116,16 @@ class Controller(QObject):
             except Exception as exc:  # noqa: BLE001
                 self._log("ERROR", f"Обновление: {exc}")
                 self._notify("error", "Zapret Manager", f"Обновление: {exc}")
-                return
+                return False
         if not updater.is_newer(release.tag, self.zapret_version):
             self._log("INFO", f"Обновление не требуется: установлена {self.zapret_version}")
-            return
+            return True
 
         self._cancel.clear()
         self._set_status(STATUS_TESTING, f"Обновление zapret до {release.tag}…")
         self._log("INFO", f"Обновление zapret до {release.tag}: останавливаю winws")
         self.winws.kill_all("обновление zapret")
+        time.sleep(1.0)  # драйвер WinDivert отпускает файлы не мгновенно
         temp_dir = Path(tempfile.mkdtemp(prefix="zm-update-"))
         try:
             archive = updater.download(
@@ -1063,7 +1141,14 @@ class Controller(QObject):
             self._log("ERROR", f"Обновление не установлено: {exc}")
             self._set_status(STATUS_ERROR, f"Обновление не установлено: {exc}")
             self._notify("error", "Zapret Manager", f"Обновление не установлено: {exc}")
-            return
+            last = self._strategy_by_key(self.config.last_strategy)
+            if last is not None:
+                self._submit(
+                    "restore-run",
+                    lambda: self._job_switch(last.key),
+                    dedupe=True,
+                )
+            return False
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -1078,9 +1163,19 @@ class Controller(QObject):
         self._prepare_lists()
         self._log("INFO", f"zapret обновлён до {release.tag}")
         self._notify("info", "Zapret Manager", f"zapret обновлён до {release.tag}")
-        self._job_benchmark(
-            self.config.settings.quick_search, f"обновление {release.tag}"
-        )
+        if benchmark:
+            self._job_benchmark(
+                self.config.settings.quick_search, f"обновление {release.tag}"
+            )
+        else:
+            last = self._strategy_by_key(self.config.last_strategy)
+            if last is not None:
+                self._submit(
+                    "apply-last",
+                    lambda: self._job_switch(last.key),
+                    dedupe=True,
+                )
+        return True
 
     def _job_check_manager(self, manual: bool) -> None:
         self._log("INFO", "Проверка обновлений Zapret Manager на GitHub…")

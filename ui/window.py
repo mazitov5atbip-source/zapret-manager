@@ -63,6 +63,8 @@ class MainWindow(QMainWindow):
         self._allow_close = False
         self._tray_hint_shown = False
         self._log_lines: list[tuple[str, str]] = []
+        self._zapret_update: str | None = None
+        self._manager_update: str | None = None
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — обход DPI")
         self.setWindowIcon(tray_icon)
@@ -160,12 +162,17 @@ class MainWindow(QMainWindow):
         self.cancel_button = QPushButton("Отменить перебор")
         self.cancel_button.hide()
         self.rescan_button = QPushButton("Обновить список")
+        self.update_button = QPushButton("Обновить")
+        self.update_button.setToolTip(
+            "Проверить обновление zapret и Zapret Manager, установить по порядку"
+        )
         for button in (
             self.bench_button,
             self.reconnect_button,
             self.stop_button,
             self.cancel_button,
             self.rescan_button,
+            self.update_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -526,6 +533,7 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.controller.stop_bypass)
         self.cancel_button.clicked.connect(self.controller.cancel_benchmark)
         self.rescan_button.clicked.connect(self.controller.rescan)
+        self.update_button.clicked.connect(self.controller.update_all)
         self.apply_button.clicked.connect(self._apply_selected)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self._apply_selected())
@@ -644,22 +652,32 @@ class MainWindow(QMainWindow):
     def _on_update_available(self, info: object) -> None:
         if isinstance(info, dict) and info.get("tag"):
             tag = str(info["tag"])
+            self._zapret_update = tag
             self.update_status_label.setText(f"Доступно обновление zapret {tag}.")
             self.install_update_button.setText(f"Обновить до {tag}")
             self.install_update_button.show()
         else:
+            self._zapret_update = None
             self.update_status_label.setText(
                 "Обновлений нет — установлена последняя версия."
             )
             self.install_update_button.hide()
+        self._refresh_update_button()
 
     def _on_manager_update(self, info: object) -> None:
         if isinstance(info, dict) and info.get("tag"):
             tag = str(info["tag"])
+            self._manager_update = tag
             self.manager_update_button.setText(f"Обновить менеджер до {tag}")
             self.manager_update_button.show()
         else:
+            self._manager_update = None
             self.manager_update_button.hide()
+        self._refresh_update_button()
+
+    def _refresh_update_button(self) -> None:
+        pending = self._manager_update or self._zapret_update
+        self.update_button.setText(f"Обновить {pending}" if pending else "Обновить")
 
     def _on_zapret_version(self, version: str) -> None:
         self.zapret_version_label.setText(
