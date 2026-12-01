@@ -1,0 +1,116 @@
+"""Подготовка списков zapret под дополнительные сервисы.
+
+Отвечает за две вещи:
+1. Домены Telegram / WhatsApp / Instagram в ``lists/list-general-user.txt`` —
+   чтобы правила `--hostlist` применяли обход к этому трафику.
+2. Режим IPSet: ``lists/ipset-all.txt`` (полный список IP) вместо заглушки
+   ``203.0.113.113/32`` — нужен для сервисов, которые соединяются по IP,
+   а не по доменному имени (Telegram Desktop, частично Instagram/WhatsApp).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+SERVICE_MARKER = "# zapret-manager: Telegram, WhatsApp, Instagram"
+IPSET_PLACEHOLDER = "203.0.113.113/32"
+
+# Домены, которые имеет смысл гнать через hostlist-правила стратегий.
+SERVICE_DOMAINS: tuple[str, ...] = (
+    "telegram.org",
+    "telegram.me",
+    "t.me",
+    "tdesktop.com",
+    "web.telegram.org",
+    "api.telegram.org",
+    "whatsapp.com",
+    "whatsapp.net",
+    "web.whatsapp.com",
+    "static.whatsapp.net",
+    "mmg.whatsapp.net",
+    "wa.me",
+    "instagram.com",
+    "www.instagram.com",
+    "i.instagram.com",
+    "cdninstagram.com",
+    "scontent.cdninstagram.com",
+    "instagramstatic-a.akamaihd.net",
+)
+
+
+def ensure_service_domains(root: Path, domains: tuple[str, ...] = SERVICE_DOMAINS) -> str | None:
+    """Один раз добавляет домены сервисов в list-general-user.txt.
+
+    Возвращает сообщение для лога или None, если менять нечего.
+    """
+    lists_dir = root / "lists"
+    path = lists_dir / "list-general-user.txt"
+    try:
+        lists_dir.mkdir(parents=True, exist_ok=True)
+        text = ""
+        if path.is_file():
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        existing = {line.strip().lower() for line in text.splitlines()}
+        missing = [domain for domain in domains if domain.lower() not in existing]
+        if not missing:
+            return None
+        block = ("\n" if text.strip() else "") + (
+            "" if SERVICE_MARKER in text else SERVICE_MARKER + "\n"
+        )
+        block += "\n".join(missing) + "\n"
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(block)
+        return (
+            f"В list-general-user.txt добавлено доменов Telegram/WhatsApp/Instagram: "
+            f"{len(missing)}"
+        )
+    except OSError as exc:
+        return f"Не удалось обновить list-general-user.txt: {exc}"
+
+
+def ipset_state(root: Path) -> str:
+    """'loaded' — полный список, 'none' — заглушка, 'any' — пустой файл."""
+    path = root / "lists" / "ipset-all.txt"
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError:
+        return "none"
+    if not text:
+        return "any"
+    if IPSET_PLACEHOLDER in text and len(text) < 200:
+        return "none"
+    return "loaded"
+
+
+def set_ipset_mode(root: Path, enabled: bool) -> str | None:
+    """Включает/выключает IPSet-фильтр, сохраняя полный список в .backup."""
+    lists_dir = root / "lists"
+    path = lists_dir / "ipset-all.txt"
+    backup = lists_dir / "ipset-all.txt.backup"
+    try:
+        lists_dir.mkdir(parents=True, exist_ok=True)
+        state = ipset_state(root)
+
+        if enabled:
+            if state == "loaded":
+                return None
+            if not backup.is_file():
+                return (
+                    "IPSet: не найден ipset-all.txt.backup — обновите списки "
+                    "в оригинальном zapret (пункт «Update IPSet List»)"
+                )
+            data = backup.read_bytes()
+            if len(data) < 100:
+                return "IPSet: резервный список пуст, включение пропущено"
+            path.write_bytes(data)
+            return "IPSet-фильтр включён: обход применяется к IP-адресам Telegram/Instagram/WhatsApp"
+
+        if state == "none":
+            return None
+        # Выключаем: полный список сохраняем в .backup, чтобы не потерять.
+        if not backup.is_file() and path.is_file() and path.stat().st_size > 200:
+            path.replace(backup)
+        path.write_text(IPSET_PLACEHOLDER + "\n", encoding="utf-8", newline="\n")
+        return "IPSet-фильтр выключен"
+    except OSError as exc:
+        return f"IPSet: ошибка записи в lists: {exc}"

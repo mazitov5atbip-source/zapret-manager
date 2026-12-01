@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec.bak
+assets/app.ico
+config.json
+logs/
+smoke-config.json
+.venv/

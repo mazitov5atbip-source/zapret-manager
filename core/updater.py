@@ -1,0 +1,298 @@
+"""Обновление zapret-discord-youtube с GitHub.
+
+Проверяет последний релиз Flowseal/zapret-discord-youtube, скачивает архив
+тега (codeload.github.com), проверяет структуру и аккуратно устанавливает
+файлы в папку zapret, сохраняя пользовательские списки.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from .version import APP_VERSION
+
+OWNER = "Flowseal"
+REPO = "zapret-discord-youtube"
+API_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/releases/latest"
+RELEASES_URL = f"https://github.com/{OWNER}/{REPO}/releases/latest"
+CODELOAD_URL = f"https://codeload.github.com/{OWNER}/{REPO}/zip/refs/tags/{{tag}}"
+USER_AGENT = f"ZapretManager/{APP_VERSION}"
+
+USER_FILES = (
+    "list-general-user.txt",
+    "list-exclude-user.txt",
+    "ipset-exclude-user.txt",
+)
+
+_VERSION_RE = re.compile(r"(\d+(?:\.\d+)*)")
+
+
+class UpdaterError(RuntimeError):
+    """Ошибка проверки или установки обновления."""
+
+
+@dataclass(frozen=True)
+class ReleaseInfo:
+    tag: str
+    page_url: str
+    zip_url: str
+    size: int = 0
+    published_at: str = ""
+
+    @property
+    def version(self) -> tuple[int, ...]:
+        return parse_version(self.tag)
+
+
+def parse_version(value: str) -> tuple[int, ...]:
+    match = _VERSION_RE.search(value or "")
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def is_newer(remote: str, local: str | None) -> bool:
+    """True, если на GitHub версия новее установленной (или локальная неизвестна)."""
+    remote_parts = parse_version(remote)
+    if not remote_parts:
+        return False
+    if not local:
+        return True
+    local_parts = parse_version(local)
+    if not local_parts:
+        return True
+    width = max(len(remote_parts), len(local_parts))
+    remote_padded = remote_parts + (0,) * (width - len(remote_parts))
+    local_padded = local_parts + (0,) * (width - len(local_parts))
+    return remote_padded > local_padded
+
+
+def detect_local_version(root: Path | None) -> str:
+    """Пытается понять установленную версию по имени папки zapret-...-1.10.4."""
+    if root is None:
+        return ""
+    match = re.search(r"(\d+\.\d+(?:\.\d+)*)$", root.name)
+    return match.group(1) if match else ""
+
+
+def _open(request: urllib.request.Request, timeout: float):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(request, timeout=timeout)
+
+
+def _tag_from_redirect(timeout: float) -> str:
+    request = urllib.request.Request(RELEASES_URL, headers={"User-Agent": USER_AGENT})
+    try:
+        with _open(request, timeout) as response:
+            url = response.geturl()
+        match = re.search(r"/releases/tag/([^/?#]+)", url)
+        if match:
+            return urllib.parse.unquote(match.group(1))
+    except Exception as exc:  # noqa: BLE001
+        raise UpdaterError(f"GitHub недоступен: {exc}") from exc
+    raise UpdaterError("Не удалось определить последнюю версию на GitHub")
+
+
+def fetch_latest(timeout: float = 12.0) -> ReleaseInfo:
+    """Возвращает последний релиз. Бросает UpdaterError при сетевой ошибке."""
+    request = urllib.request.Request(
+        API_URL,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with _open(request, timeout) as response:
+            data = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            # Лимит GitHub API — пробуем узнать тег по редиректу.
+            tag = _tag_from_redirect(timeout)
+            return ReleaseInfo(
+                tag=tag,
+                page_url=f"https://github.com/{OWNER}/{REPO}/releases/tag/{tag}",
+                zip_url=CODELOAD_URL.format(tag=tag),
+            )
+        raise UpdaterError(f"GitHub API: HTTP {exc.code}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise UpdaterError(f"Не удалось проверить обновления: {exc}") from exc
+
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag:
+        raise UpdaterError("В ответе GitHub нет tag_name")
+
+    # Приоритет — codeload (архив тега). Запасной — zip из релиза, если он есть.
+    zip_url = CODELOAD_URL.format(tag=tag)
+    size = 0
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name") or "").lower()
+        if name.endswith(".zip") and "zapret" in name:
+            zip_url = str(asset.get("browser_download_url") or zip_url)
+            size = int(asset.get("size") or 0)
+            break
+
+    return ReleaseInfo(
+        tag=tag,
+        page_url=str(data.get("html_url") or f"https://github.com/{OWNER}/{REPO}/releases/tag/{tag}"),
+        zip_url=zip_url,
+        size=size,
+        published_at=str(data.get("published_at") or ""),
+    )
+
+
+def download(
+    release: ReleaseInfo,
+    destination: Path,
+    log: Callable[[str, str], None] | None = None,
+    timeout: float = 60.0,
+) -> Path:
+    """Скачивает zip релиза. Возвращает путь к файлу."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    urls = [release.zip_url]
+    fallback = f"https://github.com/{OWNER}/{REPO}/archive/refs/tags/{release.tag}.zip"
+    if fallback not in urls:
+        urls.append(fallback)
+
+    last_error: Exception | None = None
+    for url in urls:
+        for attempt in (1, 2):
+            if log:
+                log("INFO", f"Скачивание zapret {release.tag}: {url}")
+            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            try:
+                with _open(request, timeout) as response, destination.open("wb") as handle:
+                    shutil.copyfileobj(response, handle, length=64 * 1024)
+                if destination.stat().st_size < 100_000:
+                    raise UpdaterError("скачанный архив слишком мал")
+                if not zipfile.is_zipfile(destination):
+                    raise UpdaterError("скачанный файл не является zip")
+                return destination
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if log:
+                    log("WARN", f"Не удалось скачать ({attempt}/2): {exc}")
+                time.sleep(1.0)
+    raise UpdaterError(f"Не удалось скачать обновление: {last_error}")
+
+
+def extract(archive: Path, destination: Path) -> Path:
+    """Распаковывает архив и находит корень с bin/winws.exe."""
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(destination)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise UpdaterError(f"Не удалось распаковать архив: {exc}") from exc
+
+    for candidate in destination.rglob("winws.exe"):
+        root = candidate.parent.parent
+        if (root / "bin" / "winws.exe").is_file() and list(root.glob("general*.bat")):
+            return root
+    raise UpdaterError("В архиве нет bin/winws.exe и general*.bat")
+
+
+def _read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _merge_user_file(path: Path, previous: list[str]) -> None:
+    """Оставляет новые значения и добавляет строки пользователя без дублей."""
+    current = _read_lines(path)
+    known = {line.strip().lower() for line in current if line.strip()}
+    extra = [
+        line
+        for line in previous
+        if line.strip() and line.strip().lower() not in known
+    ]
+    if not extra:
+        return
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        if current and current[-1].strip():
+            handle.write("\n")
+        handle.write("\n".join(extra) + "\n")
+
+
+def install_release(
+    root: Path,
+    source: Path,
+    backup_root: Path,
+    log: Callable[[str, str], None] | None = None,
+) -> tuple[Path, list[str]]:
+    """Устанавливает новую версию поверх root, сохраняя пользовательские списки."""
+    messages: list[str] = []
+    if not (source / "bin" / "winws.exe").is_file():
+        raise UpdaterError("В новой версии нет bin/winws.exe")
+    if not list(source.glob("general*.bat")):
+        raise UpdaterError("В новой версии нет general*.bat")
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = backup_root / f"zapret-{root.name}-{stamp}"
+    backup_root.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copytree(root, backup)
+        messages.append(f"Резервная копия: {backup}")
+    except OSError as exc:
+        raise UpdaterError(f"Не удалось создать резервную копию: {exc}") from exc
+
+    preserved_lists = {
+        name: _read_lines(root / "lists" / name) for name in USER_FILES
+    }
+    game_filter = root / "utils" / "game_filter.enabled"
+    game_filter_data = game_filter.read_bytes() if game_filter.is_file() else None
+
+    try:
+        for stale in root.glob("general*.bat"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        shutil.copytree(source, root, dirs_exist_ok=True)
+    except OSError as exc:
+        if log:
+            log("ERROR", f"Установка не удалась, файлы в резервной копии: {exc}")
+        raise UpdaterError(f"Не удалось установить файлы: {exc}") from exc
+
+    for name, previous in preserved_lists.items():
+        if previous:
+            try:
+                _merge_user_file(root / "lists" / name, previous)
+            except OSError:
+                pass
+    if game_filter_data is not None:
+        try:
+            (root / "utils").mkdir(parents=True, exist_ok=True)
+            game_filter.write_bytes(game_filter_data)
+        except OSError:
+            pass
+
+    messages.append(f"Установлено файлов: {sum(1 for _ in source.rglob('*') if _.is_file())}")
+    _prune_backups(backup_root)
+    return backup, messages
+
+
+def _prune_backups(backup_root: Path, keep: int = 3) -> None:
+    try:
+        backups = sorted(
+            (path for path in backup_root.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for stale in backups[keep:]:
+        shutil.rmtree(stale, ignore_errors=True)

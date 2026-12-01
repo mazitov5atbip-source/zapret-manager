@@ -1,0 +1,62 @@
+# -*- mode: python ; coding: utf-8 -*-
+
+from pathlib import Path
+
+ROOT = Path(SPECPATH)
+ICON = ROOT / "assets" / "app.ico"
+VERSION_FILE = ROOT / "version_info.txt"
+
+a = Analysis(
+    ["app.py"],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "tkinter",
+        "unittest",
+        "pydoc_data",
+        "PyQt6.QtQml",
+        "PyQt6.QtQuick",
+        "PyQt6.QtQuickWidgets",
+        "PyQt6.QtWebEngineCore",
+        "PyQt6.QtWebEngineWidgets",
+        "PyQt6.QtWebEngineQuick",
+        "PyQt6.QtWebChannel",
+        "PyQt6.QtWebView",
+        "PyQt6.QtMultimedia",
+        "PyQt6.QtMultimediaWidgets",
+        "PyQt6.Qt3DCore",
+        "PyQt6.QtDesigner",
+        "PyQt6.QtHelp",
+    ],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="ZapretManager",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(ICON) if ICON.is_file() else None,
+    version=str(VERSION_FILE) if VERSION_FILE.is_file() else None,
+    uac_admin=True,
+)

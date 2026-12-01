@@ -1,0 +1,1103 @@
+"""Контроллер: единая очередь фоновых задач, бенчмарк и watchdog."""
+
+from __future__ import annotations
+
+import queue
+import shutil
+import tempfile
+import threading
+import time
+import traceback
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+from PyQt6.QtCore import QObject, pyqtSignal
+
+from . import autostart, paths, probes, service_lists, telegram, updater
+from .applog import FileLogger
+from .config import Config, Settings
+from .strategies import Strategy, scan_strategies
+from .version import APP_VERSION
+from .winws import WinwsError, WinwsManager
+
+STATUS_ACTIVE = "active"
+STATUS_TESTING = "testing"
+STATUS_RECONNECTING = "reconnecting"
+STATUS_NO_INTERNET = "no_internet"
+STATUS_ERROR = "error"
+STATUS_STOPPED = "stopped"
+STATUS_STARTING = "starting"
+
+# Каждый N-й цикл watchdog делает полную проверку (все цели, включая targets.txt),
+# чтобы ловить не только полный отказ, но и частичную деградацию стратегии.
+FULL_CHECK_EVERY = 5
+
+STATUS_LABELS = {
+    STATUS_ACTIVE: "Обход активен",
+    STATUS_TESTING: "Тестирование стратегий",
+    STATUS_RECONNECTING: "Переподключение",
+    STATUS_NO_INTERNET: "Нет интернета",
+    STATUS_ERROR: "Ошибка",
+    STATUS_STOPPED: "Остановлено",
+    STATUS_STARTING: "Запуск…",
+}
+
+
+@dataclass
+class RatingRow:
+    key: str
+    name: str
+    ok: bool
+    success_rate: float | None
+    avg_ms: int | None
+    score: int | None
+    tested_at: str
+    error: str
+
+
+class Controller(QObject):
+    log_line = pyqtSignal(str, str)  # level, line
+    status_changed = pyqtSignal(str, str)  # status, detail
+    strategy_changed = pyqtSignal(str)  # имя текущей или ""
+    strategies_changed = pyqtSignal(object)  # list[Strategy]
+    ratings_changed = pyqtSignal(object)  # list[RatingRow]
+    progress = pyqtSignal(int, int, str)  # сделано, всего, имя
+    notify = pyqtSignal(str, str, str)  # level, title, message
+    autostart_changed = pyqtSignal(bool)
+    update_available = pyqtSignal(object)  # {"tag","local","page_url"} или None
+    zapret_version_changed = pyqtSignal(str)
+    telegram_status = pyqtSignal(str, str)  # level, message
+
+    def __init__(self, config: Config, root: Path | None) -> None:
+        super().__init__()
+        self.config = config
+        self.root = root
+        self.logger = FileLogger(paths.logs_dir())
+        self.winws = WinwsManager(root or paths.app_dir(), paths.logs_dir(), self._log)
+        self.strategies: list[Strategy] = []
+        self.status = STATUS_STOPPED
+        self.status_detail = "Приложение запущено"
+        self.current: Strategy | None = None
+
+        self._jobs: queue.Queue[tuple[str | None, Callable[[], None] | None]] = queue.Queue()
+        self._pending: set[str] = set()
+        self._pending_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._cancel = threading.Event()
+        self._worker: threading.Thread | None = None
+        self._watchdog: threading.Thread | None = None
+        self._fail_streak = 0
+        self._retry_at = 0.0
+        self._last_watchdog_tick = 0.0
+        self._watchdog_round = 0
+        self._video_fail_streak = 0
+        self._shutdown_done = False
+        self.latest_release: updater.ReleaseInfo | None = None
+        self._update_thread: threading.Thread | None = None
+
+        if root is not None and not self.config.zapret_version:
+            detected = updater.detect_local_version(root)
+            if detected:
+                self.config.zapret_version = detected
+
+        self.rescan(announce=False)
+        self._sync_autostart_state()
+
+    # ------------------------------------------------------------------ utils
+    def _log(self, level: str, message: str) -> None:
+        line = self.logger.write(level, message)
+        try:
+            self.log_line.emit(level.upper(), line)
+        except RuntimeError:
+            pass
+
+    def log_message(self, level: str, message: str) -> None:
+        """Публичный лог для UI."""
+        self._log(level, message)
+
+    def _notify(self, level: str, title: str, message: str) -> None:
+        try:
+            self.notify.emit(level, title, message)
+        except RuntimeError:
+            pass
+
+    def _set_status(self, status: str, detail: str = "") -> None:
+        self.status = status
+        self.status_detail = detail or STATUS_LABELS.get(status, status)
+        self.status_changed.emit(self.status, self.status_detail)
+
+    @property
+    def current_name(self) -> str:
+        return self.current.name if self.current else ""
+
+    def _sync_autostart_state(self) -> None:
+        try:
+            actual = autostart.is_enabled()
+            if actual != self.config.settings.autostart:
+                self.config.update_settings(autostart=actual)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # --------------------------------------------------------------- lifecycle
+    def start(self) -> None:
+        self._stop.clear()
+        self._worker = threading.Thread(target=self._worker_loop, name="zm-worker", daemon=True)
+        self._worker.start()
+        self._watchdog = threading.Thread(
+            target=self._watchdog_loop, name="zm-watchdog", daemon=True
+        )
+        self._watchdog.start()
+        self._update_thread = threading.Thread(
+            target=self._update_loop, name="zm-updates", daemon=True
+        )
+        self._update_thread.start()
+
+        if self.root is None:
+            self._set_status(
+                STATUS_ERROR,
+                "Не найдена папка zapret с bin/winws.exe и general*.bat",
+            )
+            self._log("ERROR", "Не найдена папка zapret. Укажите её в настройках.")
+            self._notify("error", "Zapret Manager", "Не найдена папка zapret")
+            return
+
+        self._log("INFO", "=" * 60)
+        self._log(
+            "INFO",
+            f"Zapret Manager {APP_VERSION} · zapret {self.zapret_version or 'версия неизвестна'}",
+        )
+        self._log("INFO", f"Папка zapret: {self.root}")
+        self._log("INFO", f"Стратегий найдено: {len(self.strategies)}")
+        if not paths.is_admin():
+            self._log("WARN", "Приложение запущено без прав администратора — winws.exe может не стартовать")
+
+        self._cancel.clear()
+        self._submit("startup", self._job_startup)
+
+    def shutdown(self) -> None:
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._log("INFO", "Завершение работы: останавливаю winws.exe")
+        self._stop.set()
+        self._cancel.set()
+        self.winws.close()
+        self._jobs.put((None, None))
+        if self._worker and self._worker.is_alive():
+            self._worker.join(timeout=6)
+        try:
+            # Повторная страховка: задача могла стартовать процесс в последний момент.
+            self.winws.kill_all("выход из приложения")
+        finally:
+            self.logger.close()
+
+    # ------------------------------------------------------------ job plumbing
+    def _submit(self, name: str, job: Callable[[], None], dedupe: bool = True) -> None:
+        with self._pending_lock:
+            if dedupe and name in self._pending:
+                return
+            self._pending.add(name)
+        self._jobs.put((name, job))
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                name, job = self._jobs.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if job is None:
+                break
+            try:
+                if not self._stop.is_set():
+                    job()
+            except Exception as exc:  # noqa: BLE001 — задача не должна убивать воркер
+                self._log("ERROR", f"Ошибка фоновой задачи «{name}»: {exc}")
+                self._log("DEBUG", traceback.format_exc())
+            finally:
+                with self._pending_lock:
+                    if name:
+                        self._pending.discard(name)
+
+    def _sleep(self, seconds: float) -> bool:
+        """Прерываемый сон. False — приложение завершается/задача отменена."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            if self._stop.is_set() or self._cancel.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(0.15, remaining))
+
+    # ------------------------------------------------------------------ public
+    def rescan(self, announce: bool = True) -> None:
+        if self.root is None:
+            self.strategies = []
+            self.strategies_changed.emit([])
+            self.ratings_changed.emit([])
+            return
+        strategies, warnings = scan_strategies(self.root)
+        self.strategies = strategies
+        for warning in warnings:
+            self._log("WARN", warning)
+        if announce:
+            self._log("INFO", f"Список стратегий обновлён: {len(strategies)}")
+        self.strategies_changed.emit(list(strategies))
+        self.ratings_changed.emit(self.ratings_view())
+
+    def set_root(self, path: str | Path) -> tuple[bool, str]:
+        candidate = Path(path).expanduser()
+        resolved = paths.resolve_root(candidate)
+        if resolved is None:
+            return False, "В выбранной папке нет bin\\winws.exe и general*.bat"
+        if self.root and resolved == self.root:
+            return True, "Папка уже используется"
+        self._cancel.set()
+        self.root = resolved
+        self.winws.reset_service_check()
+        self.current = None
+        self.config.zapret_root = str(resolved)
+        self.strategy_changed.emit("")
+        self.rescan()
+        self._log("INFO", f"Папка zapret изменена: {resolved}")
+        self._submit("setroot", self._job_set_root, dedupe=False)
+        return True, str(resolved)
+
+    def _job_set_root(self) -> None:
+        # winws.root обновляем только здесь: очередь задач гарантирует,
+        # что прежний бенчмарк уже завершился и не запустит процесс с новыми путями.
+        self.winws.root = self.root or self.winws.root
+        detected = updater.detect_local_version(self.root)
+        if detected:
+            self.config.zapret_version = detected
+            self.zapret_version_changed.emit(detected)
+        self.winws.kill_all("смена папки zapret")
+        self._cancel.clear()
+        self._job_startup()
+
+    def benchmark(self, quick: bool | None = None) -> None:
+        use_quick = self.config.settings.quick_search if quick is None else quick
+        self._cancel.clear()
+        self._submit("benchmark", lambda: self._job_benchmark(use_quick, "вручную"))
+
+    def reconnect(self) -> None:
+        self._cancel.clear()
+        self._submit("switch", self._job_reconnect, dedupe=True)
+
+    def switch_to(self, key: str) -> None:
+        self._cancel.clear()
+        self._submit("switch", lambda: self._job_switch(key), dedupe=True)
+
+    def stop_bypass(self) -> None:
+        self._cancel.set()
+        self._submit("stop", self._job_stop, dedupe=False)
+
+    def update_settings(self, **changes: Any) -> Settings:
+        settings = self.config.update_settings(**changes)
+        self._log("INFO", "Настройки сохранены")
+        if {"ipset_mode", "extra_services"} & set(changes):
+            self._submit("lists", self._prepare_lists, dedupe=True)
+        return settings
+
+    def set_autostart(self, enabled: bool) -> tuple[bool, str]:
+        ok, message = autostart.enable() if enabled else autostart.disable()
+        if ok:
+            self.config.update_settings(autostart=enabled)
+            self._log("INFO", message)
+            self.autostart_changed.emit(enabled)
+        else:
+            self._log("ERROR", f"Автозапуск: {message}")
+            self.autostart_changed.emit(autostart.is_enabled())
+        return ok, message
+
+    # ---------------------------------------------------------------- updates
+    @property
+    def zapret_version(self) -> str:
+        stored = self.config.zapret_version
+        if stored:
+            return stored
+        detected = updater.detect_local_version(self.root)
+        if detected:
+            self.config.zapret_version = detected
+        return detected
+
+    def check_updates(self, manual: bool = True) -> None:
+        self._submit(
+            "update-check",
+            lambda: self._job_check_updates(manual),
+            dedupe=not manual,
+        )
+
+    def install_update(self) -> None:
+        self._submit("update-install", self._job_install_update, dedupe=True)
+
+    def check_telegram_proxy(self, text: str | None = None) -> None:
+        value = self.config.telegram_proxy if text is None else text
+        self._submit(
+            "telegram-check", lambda: self._job_check_telegram(value), dedupe=True
+        )
+
+    def _job_check_telegram(self, text: str) -> None:
+        link = telegram.parse_proxy(text)
+        if link is None:
+            self.telegram_status.emit(
+                "error",
+                "Не удалось разобрать ссылку. Пример: "
+                "tg://proxy?server=HOST&port=443&secret=SECRET",
+            )
+            return
+        self._log("INFO", f"Проверка прокси Telegram: {link.host}:{link.port}")
+        ok, message = telegram.check_proxy(link)
+        self._log("INFO" if ok else "WARN", message)
+        self.telegram_status.emit("info" if ok else "error", message)
+
+    def ratings_view(self) -> list[RatingRow]:
+        if not self.strategies:
+            return []
+        ratings = self.config.ratings
+        rows: list[RatingRow] = []
+        for strategy in self.strategies:
+            raw = ratings.get(strategy.key)
+            raw = raw if isinstance(raw, dict) else {}
+            success = raw.get("success_rate")
+            score = raw.get("score")
+            rows.append(
+                RatingRow(
+                    key=strategy.key,
+                    name=strategy.name,
+                    ok=bool(raw.get("ok")),
+                    success_rate=float(success) if isinstance(success, (int, float)) else None,
+                    avg_ms=int(raw["avg_ms"]) if isinstance(raw.get("avg_ms"), int) else None,
+                    score=int(score) if isinstance(score, (int, float)) else None,
+                    tested_at=str(raw.get("tested_at") or ""),
+                    error=str(raw.get("error") or ""),
+                )
+            )
+        # Последние успешные подключения — сверху, затем остальные рабочие,
+        # затем сбойные (по времени последней проверки).
+        current_key = self.current.key if self.current else self.config.last_strategy
+        rows.sort(
+            key=lambda row: (
+                1 if row.key == current_key else 0,
+                1 if row.ok else 0,
+                row.tested_at or "",
+            ),
+            reverse=True,
+        )
+        return rows
+
+    def strategies_ranked(self) -> list[Strategy]:
+        """Стратегии в порядке таблицы: последняя успешная и рабочие сверху."""
+        order = {row.key: index for index, row in enumerate(self.ratings_view())}
+        fallback = len(order)
+        return sorted(self.strategies, key=lambda item: order.get(item.key, fallback))
+
+    # -------------------------------------------------------------- strategies
+    def _strategy_by_key(self, key: str) -> Strategy | None:
+        for strategy in self.strategies:
+            if strategy.key == key:
+                return strategy
+        return None
+
+    def _ordered_candidates(self, skip: str | None = None) -> list[Strategy]:
+        result: list[Strategy] = []
+        seen: set[str] = set()
+
+        def add(strategy: Strategy | None) -> None:
+            if strategy is None or strategy.key in seen:
+                return
+            if skip and strategy.key == skip:
+                return
+            seen.add(strategy.key)
+            result.append(strategy)
+
+        add(self._strategy_by_key(self.config.last_strategy))
+        for key, _ in self.config.working_ranked():
+            add(self._strategy_by_key(key))
+        for strategy in self.strategies:
+            add(strategy)
+        return result
+
+    # ------------------------------------------------------------- core checks
+    def _record(self, strategy: Strategy, report: probes.Report | None, ok: bool) -> None:
+        if report is None:
+            return
+        errors = "; ".join(
+            f"{item.name}: {item.error or item.status or 'fail'}" for item in report.failures()
+        )
+        self.config.set_rating(
+            strategy.key,
+            {
+                "ok": ok,
+                "success_rate": round(report.success_rate, 3),
+                "avg_ms": report.avg_ms,
+                "score": report.score,
+                "error": errors[:400],
+            },
+        )
+        self.ratings_changed.emit(self.ratings_view())
+
+    def _record_start_failure(self, strategy: Strategy, error: str) -> None:
+        self.config.mark_failure(strategy.key, error[:400])
+        self.ratings_changed.emit(self.ratings_view())
+
+    def _missing_services(self, report: probes.Report | None) -> list[str]:
+        if report is None:
+            return []
+        missing = report.missing_services()
+        # Если в Telegram настроен прокси, прямой пробник всё равно не пройдёт —
+        # не показываем это как «недоступно».
+        if self.config.telegram_proxy:
+            missing = [name for name in missing if name != "Telegram"]
+        return missing
+
+    def _service_note(self, report: probes.Report | None) -> str:
+        missing = self._missing_services(report)
+        return (" · нет: " + ", ".join(missing)) if missing else ""
+
+    def _activate(self, strategy: Strategy, report: probes.Report | None = None) -> None:
+        self.current = strategy
+        self.config.last_strategy = strategy.key
+        self._fail_streak = 0
+        self._video_fail_streak = 0
+        self._retry_at = 0.0
+        self.strategy_changed.emit(strategy.name)
+        detail = STATUS_LABELS[STATUS_ACTIVE]
+        if report is not None:
+            missing = self._missing_services(report)
+            detail = f"Discord и YouTube доступны · {report.summary()}{self._service_note(report)}"
+            if missing:
+                hint = "нужен VPN или MTProto/SOCKS-прокси (Настройки → Telegram)"
+                if "Telegram" in missing and not self.config.settings.ipset_mode:
+                    hint = (
+                        "включите IPSet-режим; если не поможет — нужен VPN/прокси "
+                        "(Настройки → Telegram)"
+                    )
+                self._log("WARN", "Недоступны: " + ", ".join(missing) + " — " + hint)
+        self._set_status(STATUS_ACTIVE, detail)
+
+    def _check_running(self) -> bool:
+        return self.winws.is_running()
+
+    def _try_strategy(self, strategy: Strategy, full: bool = True) -> bool:
+        """Запускает и проверяет стратегию. При успехе активирует её."""
+        if self._stop.is_set() or self._cancel.is_set():
+            return False
+        settings = self.config.settings
+        self._set_status(STATUS_TESTING, f"Проверка «{strategy.name}»")
+        try:
+            self.winws.start(strategy)
+        except WinwsError as exc:
+            self._log("ERROR", f"{strategy.name}: {exc}")
+            if exc.tail:
+                self._log("DEBUG", exc.tail)
+            self._record_start_failure(strategy, str(exc))
+            return False
+
+        if not self._sleep(settings.bench_wait):
+            self.winws.stop()
+            return False
+
+        if not self._check_running():
+            code = self.winws.poll()
+            tail = self.winws.tail()
+            error = f"winws.exe завершился (код {code})"
+            self._log("WARN", f"{strategy.name}: {error}")
+            if tail:
+                self._log("DEBUG", tail)
+            self._record_start_failure(strategy, f"{error}. {tail}")
+            self.winws.stop()
+            return False
+
+        if not probes.base_internet_ok():
+            self._log("WARN", "Нет базового интернета — проверка целей пропущена")
+            self.current = strategy
+            self.strategy_changed.emit(strategy.name)
+            self._set_status(
+                STATUS_NO_INTERNET,
+                "Нет доступа к интернету — обход ожидает сеть",
+            )
+            return True
+
+        report = probes.check_targets(
+            self.root,
+            settings.request_timeout,
+            full=full,
+            include_extra=settings.extra_services,
+        )
+        ok = report.ok(settings.min_success_rate)
+        self._record(strategy, report, ok)
+        self._log(
+            "INFO" if ok else "WARN",
+            f"{strategy.name}: {report.summary()} — {'рабочая' if ok else 'не прошла'}",
+        )
+        for failure in report.failures()[:4]:
+            self._log("DEBUG", f"  {failure.name}: {failure.error or failure.status}")
+        if not ok:
+            self._log("DEBUG", self.winws.tail())
+            self.winws.stop()
+            return False
+
+        self._activate(strategy, report)
+        return True
+
+    # -------------------------------------------------------------------- jobs
+    def _prepare_lists(self) -> None:
+        """Домены сервисов в user-список + режим IPSet перед запуском winws."""
+        if self.root is None:
+            return
+        settings = self.config.settings
+        if settings.extra_services:
+            message = service_lists.ensure_service_domains(self.root)
+            if message:
+                self._log("INFO", message)
+        message = service_lists.set_ipset_mode(self.root, settings.ipset_mode)
+        if message:
+            self._log("INFO", message)
+
+    def _job_startup(self) -> None:
+        if self.root is None or not self.strategies:
+            self._set_status(STATUS_ERROR, "Нет доступных стратегий general*.bat")
+            self._log("ERROR", "Нет доступных стратегий general*.bat")
+            return
+
+        self._set_status(STATUS_STARTING, "Подготовка окружения…")
+        self.winws.stop_conflicting_service()
+        self.winws.kill_all("запуск приложения")
+        self._prepare_lists()
+
+        last = self._strategy_by_key(self.config.last_strategy)
+        if last is not None:
+            self._log("INFO", f"Пробую последнюю успешную стратегию: {last.name}")
+            if self._try_strategy(last, full=True):
+                return
+            self._log("WARN", "Последняя стратегия не работает — запускаю перебор")
+
+        self._job_benchmark(self.config.settings.quick_search, "старт")
+
+    def _job_benchmark(self, quick: bool, reason: str) -> None:
+        if self.root is None or not self.strategies:
+            self._set_status(STATUS_ERROR, "Нет доступных стратегий general*.bat")
+            return
+        if self._stop.is_set():
+            return
+
+        settings = self.config.settings
+        self._set_status(STATUS_TESTING, f"Перебор стратегий ({reason})…")
+        self._log(
+            "INFO",
+            f"Бенчмарк: режим {'быстрый' if quick else 'полный'}, причина: {reason}",
+        )
+
+        if not probes.base_internet_ok():
+            self._log("WARN", "Бенчмарк отложен: нет базового интернета")
+            self._set_status(
+                STATUS_NO_INTERNET, "Нет доступа к интернету — проверка отложена"
+            )
+            self._retry_at = time.monotonic() + 60
+            return
+
+        self.winws.kill_all("бенчмарк")
+        self._prepare_lists()
+        self.current = None
+        self.strategy_changed.emit("")
+
+        candidates = self._ordered_candidates()
+        total = len(candidates)
+        working: list[tuple[Strategy, probes.Report]] = []
+        partial: list[tuple[Strategy, probes.Report]] = []
+
+        for index, strategy in enumerate(candidates, start=1):
+            if self._stop.is_set() or self._cancel.is_set():
+                break
+            self.progress.emit(index, total, strategy.name)
+            self._log("INFO", f"[{index}/{total}] {strategy.name}")
+
+            running = False
+            keep_running = False
+            try:
+                self.winws.start(strategy)
+                running = True
+                if not self._sleep(settings.bench_wait):
+                    break
+                if not self._check_running():
+                    tail = self.winws.tail()
+                    error = f"winws.exe завершился (код {self.winws.poll()})"
+                    self._log("WARN", f"  {error}")
+                    if tail:
+                        self._log("DEBUG", tail)
+                    self._record_start_failure(strategy, f"{error}. {tail}")
+                    continue
+
+                fast = probes.check_targets(
+                    self.root, settings.request_timeout, full=False
+                )
+                if not fast.critical_ok:
+                    self._record(strategy, fast, False)
+                    self._log("WARN", f"  быстрая проверка не пройдена: {fast.summary()}")
+                    continue
+
+                report = probes.check_targets(
+                    self.root,
+                    settings.request_timeout,
+                    full=True,
+                    include_extra=settings.extra_services,
+                )
+                ok = report.ok(settings.min_success_rate)
+                self._record(strategy, report, ok)
+                self._log(
+                    "INFO" if ok else "WARN",
+                    f"  {report.summary()} — {'OK' if ok else 'частично'}",
+                )
+
+                if ok:
+                    working.append((strategy, report))
+                    if quick:
+                        self._log("INFO", "Быстрый поиск: найдена рабочая стратегия")
+                        keep_running = True
+                        self._activate(strategy, report)
+                        self.progress.emit(index, total, strategy.name)
+                        return
+                else:
+                    partial.append((strategy, report))
+            except WinwsError as exc:
+                self._log("ERROR", f"  {exc}")
+                self._record_start_failure(strategy, str(exc))
+            except Exception as exc:  # noqa: BLE001
+                self._log("ERROR", f"  непредвиденная ошибка: {exc}")
+                self._record_start_failure(strategy, str(exc))
+            finally:
+                if running and not keep_running:
+                    self.winws.stop()
+
+        if self._stop.is_set() or self._cancel.is_set():
+            return
+
+        working.sort(key=lambda item: item[1].score, reverse=True)
+        partial.sort(key=lambda item: item[1].score, reverse=True)
+
+        for strategy, report in working:
+            self._log("INFO", f"Закрепляю стратегию: {strategy.name} ({report.summary()})")
+            self.winws.kill_all("фиксация стратегии")
+            if self._try_strategy(strategy, full=True):
+                self._notify("info", "Zapret Manager", f"Выбрана стратегия: {strategy.name}")
+                return
+            self._log("WARN", f"Не удалось повторно запустить «{strategy.name}»")
+
+        if partial:
+            strategy, report = partial[0]
+            self._log(
+                "WARN", f"Полностью рабочих нет. Пробую лучшую частичную: {strategy.name}"
+            )
+            self.winws.kill_all("частичная стратегия")
+            if self._try_strategy(strategy, full=False):
+                self._set_status(
+                    STATUS_ERROR,
+                    f"Стратегия «{strategy.name}» работает не полностью",
+                )
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    "Ни одна стратегия не прошла полную проверку. "
+                    "Запущена лучшая из частичных.",
+                )
+                return
+
+        self._log("ERROR", "Ни одна стратегия не заработала")
+        self._set_status(
+            STATUS_ERROR,
+            "Ни одна стратегия не работает. Повтор через 90 секунд",
+        )
+        self._retry_at = time.monotonic() + 90
+        self._notify(
+            "error",
+            "Zapret Manager",
+            "Не удалось подобрать рабочую стратегию. Проверьте интернет и права администратора.",
+        )
+
+    def _job_switch(self, key: str) -> None:
+        strategy = self._strategy_by_key(key)
+        if strategy is None:
+            self._log("ERROR", f"Стратегия не найдена: {key}")
+            return
+        self._set_status(STATUS_TESTING, f"Запуск «{strategy.name}»")
+        self.winws.kill_all("ручной выбор")
+        try:
+            self.winws.start(strategy)
+        except WinwsError as exc:
+            self._log("ERROR", str(exc))
+            self._record_start_failure(strategy, str(exc))
+            self._set_status(STATUS_ERROR, f"Не удалось запустить «{strategy.name}»")
+            return
+        if not self._sleep(self.config.settings.bench_wait):
+            self.winws.stop()
+            return
+        if not self._check_running():
+            error = f"winws.exe завершился (код {self.winws.poll()})"
+            self._log("ERROR", f"{strategy.name}: {error}")
+            self._record_start_failure(strategy, error)
+            self._set_status(STATUS_ERROR, f"«{strategy.name}» завершилась сразу после запуска")
+            return
+
+        report = probes.check_targets(
+            self.root,
+            self.config.settings.request_timeout,
+            full=True,
+            include_extra=self.config.settings.extra_services,
+        )
+        ok = report.ok(self.config.settings.min_success_rate)
+        self._record(strategy, report, ok)
+        self._activate(strategy, report if ok else None)
+        if ok:
+            self._log("INFO", f"Вручную выбрана рабочая стратегия: {strategy.name}")
+            self._notify("info", "Zapret Manager", f"Стратегия: {strategy.name}")
+        else:
+            self._set_status(
+                STATUS_ERROR,
+                f"«{strategy.name}» запущена, но проверка не пройдена ({report.summary()})",
+            )
+            self._log("WARN", f"Стратегия {strategy.name} запущена, но проверка не пройдена")
+
+    def _job_reconnect(self) -> None:
+        strategy = self.current or self._strategy_by_key(self.config.last_strategy)
+        if strategy is None:
+            self._job_benchmark(self.config.settings.quick_search, "переподключение")
+            return
+        self._log("INFO", f"Переподключение стратегии: {strategy.name}")
+        self._set_status(STATUS_RECONNECTING, f"Перезапуск «{strategy.name}»")
+        self.winws.kill_all("переподключение")
+        if self._try_strategy(strategy, full=True):
+            return
+        self._log("WARN", "Переподключение не удалось — переключаюсь на другую стратегию")
+        self._handle_failure("Не удалось переподключить текущую стратегию")
+
+    def _job_stop(self) -> None:
+        self._cancel.set()
+        self._log("INFO", "Обход остановлен пользователем")
+        self.winws.stop()
+        self.current = None
+        self.strategy_changed.emit("")
+        self._retry_at = 0.0
+        self._set_status(STATUS_STOPPED, "Обход остановлен вручную")
+
+    # ----------------------------------------------------------------- updates
+    def _updates_due(self, daily: bool = False) -> bool:
+        raw = self.config.last_update_check
+        if not raw:
+            return True
+        try:
+            last = datetime.fromisoformat(raw)
+        except ValueError:
+            return True
+        now = datetime.now()
+        if daily:
+            return last.date() < now.date()
+        return now - last >= timedelta(days=1)
+
+    def _update_loop(self) -> None:
+        # Проверка после запуска, если с прошлой прошло больше суток.
+        if self._updates_due():
+            self._submit(
+                "update-check", lambda: self._job_check_updates(False), dedupe=False
+            )
+        while not self._stop.is_set():
+            now = datetime.now()
+            target = now.replace(hour=9, minute=0, second=0, microsecond=0)
+            if target <= now:
+                target += timedelta(days=1)
+            while not self._stop.is_set():
+                remaining = (target - datetime.now()).total_seconds()
+                if remaining <= 0:
+                    break
+                self._stop.wait(min(remaining, 60.0))
+            if self._stop.is_set():
+                break
+            # Ежедневная проверка в 9:00 по локальному времени.
+            if self._updates_due(daily=True):
+                self._submit(
+                    "update-check", lambda: self._job_check_updates(False), dedupe=False
+                )
+
+    def _job_check_updates(self, manual: bool) -> None:
+        if self.root is None:
+            if manual:
+                self._notify("warning", "Zapret Manager", "Папка zapret не найдена")
+            return
+        self._log("INFO", "Проверка обновлений zapret на GitHub…")
+        try:
+            release = updater.fetch_latest()
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARN", f"Проверка обновлений не удалась: {exc}")
+            if manual:
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    f"Не удалось проверить обновления: {exc}",
+                )
+            return
+
+        local = self.zapret_version
+        self.config.last_update_check = datetime.now().isoformat(timespec="seconds")
+        if updater.is_newer(release.tag, local):
+            self.latest_release = release
+            self._log(
+                "INFO",
+                f"Доступно обновление zapret: {local or '—'} → {release.tag} "
+                f"({release.page_url})",
+            )
+            self.update_available.emit(
+                {"tag": release.tag, "local": local, "page_url": release.page_url}
+            )
+            self._notify(
+                "info", "Zapret Manager", f"Доступно обновление zapret {release.tag}"
+            )
+            if self.config.settings.auto_update:
+                self._log("INFO", "Автообновление включено — устанавливаю без подтверждения")
+                self._job_install_update(release.tag)
+            return
+
+        self.latest_release = None
+        self.update_available.emit(None)
+        self._log(
+            "INFO",
+            f"Обновлений zapret нет: установлена {local or 'неизвестно'}, "
+            f"на GitHub {release.tag}",
+        )
+        if manual:
+            self._notify(
+                "info",
+                "Zapret Manager",
+                f"Обновлений нет: zapret {release.tag} — последняя версия",
+            )
+
+    def _job_install_update(self, tag: str | None = None) -> None:
+        if self.root is None or self._stop.is_set():
+            return
+        release = self.latest_release
+        if release is None or (tag and release.tag != tag):
+            try:
+                release = updater.fetch_latest()
+            except Exception as exc:  # noqa: BLE001
+                self._log("ERROR", f"Обновление: {exc}")
+                self._notify("error", "Zapret Manager", f"Обновление: {exc}")
+                return
+        if not updater.is_newer(release.tag, self.zapret_version):
+            self._log("INFO", f"Обновление не требуется: установлена {self.zapret_version}")
+            return
+
+        self._cancel.clear()
+        self._set_status(STATUS_TESTING, f"Обновление zapret до {release.tag}…")
+        self._log("INFO", f"Обновление zapret до {release.tag}: останавливаю winws")
+        self.winws.kill_all("обновление zapret")
+        temp_dir = Path(tempfile.mkdtemp(prefix="zm-update-"))
+        try:
+            archive = updater.download(
+                release, temp_dir / f"zapret-{release.tag}.zip", self._log
+            )
+            source = updater.extract(archive, temp_dir / "src")
+            _, messages = updater.install_release(
+                self.root, source, paths.data_dir() / "backup", self._log
+            )
+            for message in messages:
+                self._log("INFO", message)
+        except Exception as exc:  # noqa: BLE001
+            self._log("ERROR", f"Обновление не установлено: {exc}")
+            self._set_status(STATUS_ERROR, f"Обновление не установлено: {exc}")
+            self._notify("error", "Zapret Manager", f"Обновление не установлено: {exc}")
+            return
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        self.config.zapret_version = release.tag
+        self.latest_release = None
+        self.update_available.emit(None)
+        self.zapret_version_changed.emit(release.tag)
+        self.current = None
+        self._fail_streak = 0
+        self.strategy_changed.emit("")
+        self.rescan()
+        self._prepare_lists()
+        self._log("INFO", f"zapret обновлён до {release.tag}")
+        self._notify("info", "Zapret Manager", f"zapret обновлён до {release.tag}")
+        self._job_benchmark(
+            self.config.settings.quick_search, f"обновление {release.tag}"
+        )
+
+    # ---------------------------------------------------------------- watchdog
+    def _watchdog_loop(self) -> None:
+        while not self._stop.wait(2.0):
+            if self._stop.is_set():
+                break
+            if self.root is None or not self.strategies:
+                continue
+            settings = self.config.settings
+            if not settings.watchdog_enabled:
+                continue
+            if self.status in (STATUS_STOPPED, STATUS_TESTING, STATUS_STARTING):
+                continue
+            now = time.monotonic()
+            if now - self._last_watchdog_tick < settings.check_interval:
+                continue
+            self._last_watchdog_tick = now
+            self._submit("watchdog", self._job_watchdog)
+
+    def _job_watchdog(self) -> None:
+        if self._stop.is_set():
+            return
+        settings = self.config.settings
+        if not settings.watchdog_enabled:
+            return
+        if self.status == STATUS_STOPPED:
+            return
+
+        if self._retry_at:
+            if time.monotonic() < self._retry_at:
+                return
+            self._retry_at = 0.0
+            self._log("INFO", "Повторная попытка подбора стратегии")
+            self._job_benchmark(False, "повтор после сбоя")
+            return
+
+        if not probes.base_internet_ok():
+            if self.status != STATUS_NO_INTERNET:
+                self._log("WARN", "Базовый интернет недоступен — обход не трогаю")
+                self._set_status(
+                    STATUS_NO_INTERNET,
+                    "Нет доступа к интернету. Проверьте Wi-Fi/кабель.",
+                )
+            self._fail_streak = 0
+            return
+
+        if self.current is None:
+            self._log("INFO", "Нет активной стратегии — запускаю подбор")
+            self._job_benchmark(settings.quick_search, "нет активной стратегии")
+            return
+
+        if not self._check_running():
+            self._log("WARN", "winws.exe не запущен — перезапускаю стратегию")
+            self._set_status(STATUS_RECONNECTING, "Процесс обхода завершился")
+            self._handle_failure("winws.exe неожиданно завершился")
+            return
+
+        self._watchdog_round += 1
+        full = self._watchdog_round % FULL_CHECK_EVERY == 0
+        report = probes.check_targets(
+            self.root,
+            settings.request_timeout,
+            full=full,
+            include_extra=full and settings.extra_services,
+        )
+        if full:
+            self._log(
+                "DEBUG",
+                f"Плановая полная проверка: {report.summary()}",
+            )
+            video_failed = any(
+                item.name == "YouTube Video CDN" and not item.ok
+                for item in report.results
+            )
+            if video_failed:
+                self._video_fail_streak += 1
+                self._log(
+                    "WARN",
+                    f"Видео YouTube не загружается ({self._video_fail_streak}/2)",
+                )
+                if self._video_fail_streak >= 2:
+                    self._video_fail_streak = 0
+                    self._fail_streak = 0
+                    self._set_status(
+                        STATUS_RECONNECTING,
+                        "Видео YouTube не работает — ищу другую стратегию",
+                    )
+                    self._handle_failure("видео YouTube недоступно")
+                    return
+            else:
+                self._video_fail_streak = 0
+        if report.ok(settings.min_success_rate):
+            if self._fail_streak:
+                self._log("INFO", "Соединение восстановилось")
+            self._fail_streak = 0
+            self._set_status(
+                STATUS_ACTIVE,
+                f"Обход работает · {report.summary()}{self._service_note(report)}",
+            )
+            return
+
+        self._fail_streak += 1
+        self._log(
+            "WARN",
+            f"Проверка целей не пройдена ({self._fail_streak}/{settings.fail_threshold}): "
+            f"{report.summary()}",
+        )
+        if self._fail_streak >= settings.fail_threshold:
+            self._fail_streak = 0
+            self._handle_failure("Целевые ресурсы недоступны при рабочем интернете")
+        else:
+            self._set_status(
+                STATUS_RECONNECTING,
+                f"Проверка не пройдена ({self._fail_streak}/{settings.fail_threshold})",
+            )
+
+    def _handle_failure(self, reason: str) -> None:
+        if self._stop.is_set():
+            return
+        self._log("WARN", f"Сбой обхода: {reason}")
+        self._set_status(STATUS_RECONNECTING, "Ищу лучшую рабочую стратегию…")
+
+        current = self.current
+        if current is not None:
+            # Чтобы сбойная стратегия не выбиралась снова как «лучшая»,
+            # снимаем флаг ok (оценка и статистика сохраняются).
+            self.config.mark_failure(current.key, reason[:400])
+            self._log(
+                "WARN",
+                f"Стратегия «{current.name}» исключена из рейтинга до следующей удачной проверки",
+            )
+            self.ratings_changed.emit(self.ratings_view())
+
+        self.winws.kill_all("сбой соединения")
+
+        current_key = current.key if current else None
+        # working_ranked() уже отсортирован по оценке: первой пробуем лучшую.
+        ranked: list[tuple[Strategy, float]] = []
+        for key, entry in self.config.working_ranked():
+            strategy = self._strategy_by_key(key)
+            if strategy is None or strategy.key == current_key:
+                continue
+            ranked.append((strategy, float(entry.get("score") or 0)))
+
+        for strategy, score in ranked:
+            if self._stop.is_set():
+                return
+            self._log(
+                "INFO",
+                f"Пробую лучшую сохранённую стратегию: {strategy.name} "
+                f"(оценка {int(round(score))})",
+            )
+            if self._try_strategy(strategy, full=True):
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    f"Обход восстановлен на стратегии «{strategy.name}»",
+                )
+                return
+
+        if ranked:
+            self._log("WARN", "Сохранённые стратегии не отвечают — полный перебор")
+        else:
+            self._log("INFO", "Сохранённых резервных стратегий нет — полный перебор")
+        self._job_benchmark(False, "после сбоя")
+
+    # ------------------------------------------------------------------ helper
+    def dump_status(self) -> dict[str, Any]:
+        return {
+            "root": str(self.root) if self.root else None,
+            "status": self.status,
+            "detail": self.status_detail,
+            "current": self.current_name,
+            "strategies": len(self.strategies),
+            "fail_streak": self._fail_streak,
+            "time": datetime.now().isoformat(timespec="seconds"),
+        }
