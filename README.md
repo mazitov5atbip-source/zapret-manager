@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.4.0.0**
+**Версия: 1.4.0.1**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -16,10 +16,17 @@ Discord/YouTube и переподключается при сбоях. Живё�
 ## Правило версий
 
 Последняя цифра версии увеличивается на 1 после **каждой** правки приложения:
-`1.3.0.1` → `1.3.0.2` → `1.4.0.0` и так далее. Версия задаётся в двух местах —
+`1.3.0.1` → `1.3.0.2` → `1.4.0.1` и так далее. Версия задаётся в двух местах —
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
+
+## Что нового в 1.4.0.1
+
+- **Исправлен запуск на другом ПК.** Папка zapret только с winws2.exe
+  (без winws.exe) больше не вызывает FileNotFoundError при поиске.
+- Любая непредвиденная ошибка теперь показывается понятным окном, а traceback
+  сохраняется в logs\crash-*.log вместо всплывающего окна PyInstaller.
 
 ## Что нового в 1.4.0.0
 
@@ -410,7 +417,7 @@ zapret-manager/
     updater.py           проверка/скачивание/установка релизов zapret
     selfupdate.py        самообновление менеджера с GitHub
     telegram.py          разбор и проверка MTProto/SOCKS-прокси
-    version.py           версия приложения (1.4.0.0)
+    version.py           версия приложения (1.4.0.1)
     autostart.py         Планировщик заданий Windows + ремонт задачи
     applog.py            файловый лог
   ui/
@@ -422,7 +429,7 @@ zapret-manager/
   tools/relaunch.ps1     перезапуск с правами администратора
   ZapretManager.spec     onefile-сборка с requireAdministrator
   ZapretManagerOnedir.spec  onedir-сборка
-  version_info.txt       версия exe 1.4.0.0 (свойства файла)
+  version_info.txt       версия exe 1.4.0.1 (свойства файла)
   build.ps1, build.bat   сборка onefile
   build-onedir.ps1       сборка onedir
   install.ps1            установка в %LOCALAPPDATA% + ярлык на Рабочем столе

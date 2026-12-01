@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import traceback
+from datetime import datetime
 from pathlib import Path
 
 _REPORT: list[str] = []
@@ -372,5 +374,35 @@ QToolTip {
 """
 
 
+def _crash(exc: BaseException) -> int:
+    """Показывает понятное окно вместо traceback PyInstaller и пишет crash-лог."""
+    details = traceback.format_exc()
+    log_path: Path | None = None
+    try:
+        from core import paths as app_paths
+
+        log_path = app_paths.logs_dir() / f"crash-{datetime.now():%Y%m%d-%H%M%S}.log"
+        log_path.write_text(details, encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        log_path = None
+    try:
+        from PyQt6.QtWidgets import QApplication, QMessageBox
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        message = f"Непредвиденная ошибка:\n{exc}"
+        if log_path is not None:
+            message += f"\n\nПодробности сохранены в:\n{log_path}"
+        QMessageBox.critical(None, "Zapret Manager", message)
+        app.quit()
+    except Exception:  # noqa: BLE001
+        pass
+    return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(_crash(exc))

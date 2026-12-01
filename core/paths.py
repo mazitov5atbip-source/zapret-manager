@@ -129,6 +129,16 @@ def is_zapret_root(path: Path) -> bool:
         return False
 
 
+def _exe_mtime(path: Path) -> float:
+    """Время изменения winws.exe/winws2.exe; 0, если файлов нет."""
+    for name in ("winws.exe", "winws2.exe"):
+        try:
+            return (path / "bin" / name).stat().st_mtime
+        except OSError:
+            continue
+    return 0.0
+
+
 def resolve_root(path: Path) -> Path | None:
     """Если выбрана родительская папка — ищем внутри подпапку с zapret."""
     if is_zapret_root(path):
@@ -139,7 +149,7 @@ def resolve_root(path: Path) -> Path | None:
         return None
     if not candidates:
         return None
-    candidates.sort(key=lambda p: (p / "bin" / "winws.exe").stat().st_mtime, reverse=True)
+    candidates.sort(key=_exe_mtime, reverse=True)
     return candidates[0]
 
 
@@ -200,11 +210,7 @@ def find_zapret_root(
 
     def rank(path: Path) -> tuple[int, float]:
         name_score = 2 if "zapret" in path.name.lower() else 0
-        try:
-            mtime = (path / "bin" / "winws.exe").stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        return name_score, mtime
+        return name_score, _exe_mtime(path)
 
     ordered = sorted(found.values(), key=rank, reverse=True)
     return ordered[0], ordered
