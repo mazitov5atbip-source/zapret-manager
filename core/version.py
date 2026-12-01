@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "Zapret Manager"
-APP_VERSION = "1.3.0.5"
+APP_VERSION = "1.3.0.6"
 APP_ID = "Flowseal.ZapretManager"
 
 

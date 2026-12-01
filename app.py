@@ -252,6 +252,16 @@ QLabel#strategyName {
     font-weight: 600;
     color: #1d4ed8;
 }
+QLabel#optionTitle {
+    font-size: 10pt;
+    font-weight: 600;
+    color: #334155;
+}
+QLabel#optionState {
+    font-size: 9pt;
+    font-weight: 700;
+    color: #64748b;
+}
 QLabel#footer {
     color: #64748b;
     font-size: 9pt;

@@ -43,6 +43,7 @@ from core.controller import (
 )
 from core.version import APP_NAME, APP_VERSION
 from . import icons
+from .toggle import ToggleSwitch
 
 LOG_COLORS = {
     "ERROR": "#f87171",
@@ -138,15 +139,29 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(buttons)
 
         options_row = QHBoxLayout()
-        self.force_tcp_check = QCheckBox("Force TCP (YouTube)")
-        self.force_tcp_check.setToolTip(
+        options_row.setSpacing(8)
+        option_title = QLabel("Force TCP")
+        option_title.setObjectName("optionTitle")
+        self.force_tcp_switch = ToggleSwitch()
+        self.force_tcp_switch.setToolTip(
             "Блокирует QUIC (UDP 443) в браузерах через брандмауэр Windows, "
             "чтобы YouTube шёл по TCP. Перезапустите браузер после включения. "
             "Правила удаляются при выходе из приложения."
         )
-        options_row.addWidget(self.force_tcp_check)
+        self.force_tcp_state = QLabel("OFF")
+        self.force_tcp_state.setObjectName("optionState")
+        options_row.addWidget(option_title)
+        options_row.addWidget(self.force_tcp_switch)
+        options_row.addWidget(self.force_tcp_state)
         options_row.addStretch(1)
         root_layout.addLayout(options_row)
+
+        option_hint = QLabel(
+            "Ускоряет YouTube при просадках: браузер переходит с QUIC на TCP."
+        )
+        option_hint.setObjectName("footer")
+        option_hint.setWordWrap(True)
+        root_layout.addWidget(option_hint)
 
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
@@ -456,7 +471,8 @@ class MainWindow(QMainWindow):
         self.minimized_check.toggled.connect(self._apply_settings)
         self.extra_check.toggled.connect(self._apply_settings)
         self.ipset_check.toggled.connect(self._apply_settings)
-        self.force_tcp_check.toggled.connect(self._apply_settings)
+        self.force_tcp_switch.toggled.connect(self._update_force_tcp_state)
+        self.force_tcp_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._apply_settings)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
 
@@ -479,7 +495,7 @@ class MainWindow(QMainWindow):
             self.autostart_check,
             self.extra_check,
             self.ipset_check,
-            self.force_tcp_check,
+            self.force_tcp_switch,
             self.auto_update_check,
         )
         for widget in widgets:
@@ -496,7 +512,8 @@ class MainWindow(QMainWindow):
             self.autostart_check.setChecked(settings.autostart)
             self.extra_check.setChecked(settings.extra_services)
             self.ipset_check.setChecked(settings.ipset_mode)
-            self.force_tcp_check.setChecked(settings.force_tcp)
+            self.force_tcp_switch.setChecked(settings.force_tcp)
+            self._update_force_tcp_state(settings.force_tcp)
             self.auto_update_check.setChecked(settings.auto_update)
         finally:
             for widget in widgets:
@@ -504,6 +521,11 @@ class MainWindow(QMainWindow):
         self.config_label.setText(
             f"config.json: {self.controller.config.path}\nЛоги: {paths.logs_dir()}"
         )
+
+    def _update_force_tcp_state(self, checked: bool) -> None:
+        self.force_tcp_state.setText("ON" if checked else "OFF")
+        color = "#15803d" if checked else "#64748b"
+        self.force_tcp_state.setStyleSheet(f"color: {color};")
 
     def _apply_settings(self) -> None:
         self.controller.update_settings(
@@ -517,7 +539,7 @@ class MainWindow(QMainWindow):
             start_minimized=self.minimized_check.isChecked(),
             extra_services=self.extra_check.isChecked(),
             ipset_mode=self.ipset_check.isChecked(),
-            force_tcp=self.force_tcp_check.isChecked(),
+            force_tcp=self.force_tcp_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
         )
         self._load_settings()
