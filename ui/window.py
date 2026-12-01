@@ -45,7 +45,7 @@ from core.controller import (
     Controller,
 )
 from core.version import APP_NAME, APP_VERSION
-from . import icons
+from . import brand_icons, icons
 from .toggle import ToggleSwitch
 
 LOG_COLORS = {
@@ -124,21 +124,26 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(card)
 
         self.service_labels: dict[str, QLabel] = {}
+        self._service_titles = {
+            "discord": "Discord",
+            "youtube": "YouTube",
+            "telegram": "Telegram",
+            "whatsapp": "WhatsApp",
+            "instagram": "Instagram",
+        }
         services_row = QHBoxLayout()
-        services_row.setSpacing(6)
-        for key, title in (
-            ("discord", "Discord"),
-            ("youtube", "YouTube"),
-            ("telegram", "Telegram"),
-            ("whatsapp", "WhatsApp"),
-            ("instagram", "Instagram"),
-        ):
-            pill = QLabel(title)
+        services_row.setSpacing(8)
+        for key, title in self._service_titles.items():
+            pill = QLabel()
             pill.setObjectName("servicePill")
+            pill.setFixedSize(32, 32)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pill.setAccessibleName(title)
             pill.setToolTip(f"{title}: нет данных")
             pill.setStyleSheet(
-                "color:#94a3b8; background:#f1f5f9; border-radius:9px; padding:3px 9px;"
+                "background:#ffffff; border:1px solid #e2e8f0; border-radius:16px;"
             )
+            pill.setPixmap(brand_icons.service_pixmap(key, 22))
             self.service_labels[key] = pill
             services_row.addWidget(pill)
         services_row.addStretch(1)
@@ -724,16 +729,18 @@ class MainWindow(QMainWindow):
         for key, label in self.service_labels.items():
             state = data.get(key)
             if state is None:
-                color, background, text = "#94a3b8", "#f1f5f9", "нет данных"
+                border, text = "#e2e8f0", "нет данных"
             elif state:
-                color, background, text = "#15803d", "#dcfce7", "доступен"
+                border, text = "#86efac", "доступен"
             else:
-                color, background, text = "#b91c1c", "#fee2e2", "недоступен"
+                border, text = "#fca5a5", "недоступен"
             label.setStyleSheet(
-                f"color:{color}; background:{background}; "
-                "border-radius:9px; padding:3px 9px;"
+                "background:#ffffff; "
+                f"border:1px solid {border}; border-radius:16px;"
             )
-            label.setToolTip(f"{label.text()}: {text}")
+            label.setPixmap(brand_icons.service_pixmap(key, 22, state))
+            title = self._service_titles.get(key, key)
+            label.setToolTip(f"{title}: {text}")
 
     def start_full_benchmark(self) -> None:
         answer = QMessageBox.question(
