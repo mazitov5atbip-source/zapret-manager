@@ -137,6 +137,17 @@ class MainWindow(QMainWindow):
         buttons.addStretch(1)
         root_layout.addLayout(buttons)
 
+        options_row = QHBoxLayout()
+        self.force_tcp_check = QCheckBox("Force TCP (YouTube)")
+        self.force_tcp_check.setToolTip(
+            "Блокирует QUIC (UDP 443) в браузерах через брандмауэр Windows, "
+            "чтобы YouTube шёл по TCP. Перезапустите браузер после включения. "
+            "Правила удаляются при выходе из приложения."
+        )
+        options_row.addWidget(self.force_tcp_check)
+        options_row.addStretch(1)
+        root_layout.addLayout(options_row)
+
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
         self.progress.setFixedHeight(16)
@@ -269,14 +280,6 @@ class MainWindow(QMainWindow):
             "Нужен сервисам, которые соединяются по IP, а не по домену. "
             "Выключите, если какой-то сайт начал открываться хуже."
         )
-        self.force_tcp_check = QCheckBox(
-            "Force TCP для YouTube: блокировать QUIC (UDP 443) в браузерах"
-        )
-        self.force_tcp_check.setToolTip(
-            "Если видео заикается или останавливается, браузер переключается на TCP. "
-            "Правила брандмауэра создаются для Chrome/Edge/Firefox и удаляются при выходе. "
-            "После включения перезапустите браузер."
-        )
 
         form.addRow(self.quick_check)
         form.addRow(self.watchdog_check)
@@ -289,7 +292,6 @@ class MainWindow(QMainWindow):
         form.addRow(self.autostart_check)
         form.addRow(self.extra_check)
         form.addRow(self.ipset_check)
-        form.addRow(self.force_tcp_check)
         outer.addWidget(search_box)
 
         path_box = QGroupBox("Папка zapret-discord-youtube")
