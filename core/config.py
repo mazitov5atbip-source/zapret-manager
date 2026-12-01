@@ -26,6 +26,8 @@ class Settings:
     # Дополнительные сервисы: проверка и обход Telegram / WhatsApp / Instagram.
     extra_services: bool = True
     ipset_mode: bool = True
+    # Блокировать QUIC (UDP 443) в браузерах, чтобы YouTube шёл по TCP.
+    force_tcp: bool = False
     # Устанавливать обновления zapret с GitHub без подтверждения.
     auto_update: bool = False
 

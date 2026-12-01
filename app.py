@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from pathlib import Path
 
-# До импорта Qt обрабатываем только консольные флаги.
+_REPORT: list[str] = []
 
 
 def _arg_value(args: list[str], name: str) -> str | None:
@@ -25,6 +26,7 @@ def _arg_value(args: list[str], name: str) -> str | None:
 
 
 def _emit(text: str = "") -> None:
+    _REPORT.append(text)
     stream = sys.stdout
     if stream is None:
         return
@@ -106,6 +108,7 @@ def main() -> int:
     selftest = "--selftest" in args
     autostart_mode = "--autostart" in args
     no_elevate = "--no-elevate" in args
+    report_arg = _arg_value(args, "--report")
 
     if "--version" in args:
         from core.version import APP_NAME, APP_VERSION
@@ -115,7 +118,14 @@ def main() -> int:
 
     # Консольная диагностика не требует Qt и прав администратора.
     if list_only or selftest:
-        return _diagnostics(root_arg, list_only)
+        _REPORT.clear()
+        code = _diagnostics(root_arg, list_only)
+        if report_arg:
+            try:
+                Path(report_arg).write_text("\n".join(_REPORT), encoding="utf-8")
+            except OSError:
+                pass
+        return code
 
     from core import paths
 

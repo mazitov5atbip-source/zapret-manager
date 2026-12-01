@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.3.0.3**
+**Версия: 1.3.0.4**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -16,7 +16,7 @@ Discord/YouTube и переподключается при сбоях. Живё�
 ## Правило версий
 
 Последняя цифра версии увеличивается на 1 после **каждой** правки приложения:
-`1.3.0.1` → `1.3.0.2` → `1.3.0.3` и так далее. Версия задаётся в двух местах —
+`1.3.0.1` → `1.3.0.2` → `1.3.0.4` и так далее. Версия задаётся в двух местах —
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
@@ -30,8 +30,12 @@ Discord/YouTube и переподключается при сбоях. Живё�
   YouTube, i.ytimg.com и целей из `utils/targets.txt`. Считается success rate,
   средняя задержка и итоговый рейтинг. «Быстрый поиск» останавливается на первой
   полностью рабочей стратегии, полный режим тестирует все и выбирает лучшую.
-- **Проверка видео YouTube.** Отдельно проверяется TLS до видео-CDN
-  `googlevideo.com` — именно его провайдер режет, когда «сайт открывается, а видео нет».
+- **Проверка видео YouTube.** Сначала проверяется TLS до видео-CDN
+  `googlevideo.com`, затем **реальная загрузка 300 КБ** видеопотока (URL получается
+  через встроенный yt-dlp). Именно это отличает «сайт открывается» от «видео играет».
+- **Force TCP для YouTube.** При желании блокирует QUIC (UDP 443) в Chrome/Edge/Firefox
+  через брандмауэр Windows, чтобы браузер перешёл на TCP — помогает при заикании видео.
+  Правила удаляются при выходе из приложения.
 - **Память.** Последняя успешная стратегия и рейтинг сохраняются в `config.json`.
   При следующем запуске сразу проверяется и включается именно она, если работает.
 - **Сортировка.** В таблице и в меню трея сверху идут текущая/последняя успешная
@@ -139,9 +143,9 @@ Exe можно держать в любой папке: путь к zapret хр�
 4. Быстрая проверка: `https://discord.com/api/v10/gateway`, `https://www.youtube.com`,
    `https://i.ytimg.com`. При провале стратегия сразу помечается нерабочей.
 5. Полная проверка: Discord (API/Gateway/CDN), YouTube (web/short/картинки),
-   **видео-CDN `googlevideo.com`** (TLS-рукопожатие), Telegram, WhatsApp
-   (web/медиа/static), Instagram, Google, Cloudflare и все HTTPS/PING-цели
-   из `utils/targets.txt`.
+   **видео-CDN `googlevideo.com`** (TLS-рукопожатие + **реальная загрузка 300 КБ**),
+   Telegram, WhatsApp (web/медиа/static), Instagram, Google, Cloudflare и все
+   HTTPS/PING-цели из `utils/targets.txt`.
 6. Оценка: `success_rate * 1000 - avg_ms * 0.25`. Рабочей считается стратегия,
    у которой все критичные цели OK и success rate ≥ `min_success_rate` (0.7).
 
@@ -250,6 +254,7 @@ Telegram часто блокируют именно по IP (TCP на 443/80/522
     "autostart": true,
     "extra_services": true,
     "ipset_mode": true,
+    "force_tcp": false,
     "auto_update": false
   },
   "ratings": {
@@ -292,7 +297,8 @@ python app.py --selftest --root "D:\zapret"     # с явной папкой
 ```
 
 Дополнительные флаги: `--root <path>`, `--no-elevate` (запуск GUI без UAC, только
-для отладки), `--autostart` (старт в трее без окна), `--version`.
+для отладки), `--autostart` (старт в трее без окна), `--version`,
+`--report <file>` (сохранить вывод `--selftest` в файл — удобно для windowed-exe).
 
 ## Решение проблем
 
@@ -345,11 +351,13 @@ zapret-manager/
     strategies.py        парсер general*.bat → аргументы winws
     service_lists.py     домены Telegram/WhatsApp/Instagram + IPSet-режим
     probes.py            базовый интернет + HTTPS/TCP/видео-CDN пробы
+    youtube.py           реальная загрузка видео YouTube (yt-dlp)
+    quic_block.py        Force TCP: блокировка QUIC через брандмауэр
     winws.py             запуск/остановка winws.exe, taskkill, лог процесса
     controller.py        очередь задач, бенчмарк, watchdog, рейтинг
     updater.py           проверка/скачивание/установка релизов zapret
     telegram.py          разбор и проверка MTProto/SOCKS-прокси
-    version.py           версия приложения (1.3.0.3)
+    version.py           версия приложения (1.3.0.4)
     autostart.py         Планировщик заданий Windows
     applog.py            файловый лог
   ui/
@@ -359,7 +367,7 @@ zapret-manager/
   tools/make_icon.py     генерация assets/app.ico без зависимостей
   tools/relaunch.ps1     перезапуск с правами администратора
   ZapretManager.spec     onefile-сборка с requireAdministrator
-  version_info.txt       версия exe 1.3.0.3 (свойства файла)
+  version_info.txt       версия exe 1.3.0.4 (свойства файла)
   build.ps1, build.bat   сборка
   install.ps1            установка в %LOCALAPPDATA% + ярлык на Рабочем столе
 ```

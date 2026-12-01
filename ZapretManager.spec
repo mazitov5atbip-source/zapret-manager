@@ -2,16 +2,20 @@
 
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_all
+
 ROOT = Path(SPECPATH)
 ICON = ROOT / "assets" / "app.ico"
 VERSION_FILE = ROOT / "version_info.txt"
 
+yt_datas, yt_binaries, yt_hiddenimports = collect_all("yt_dlp")
+
 a = Analysis(
     ["app.py"],
     pathex=[str(ROOT)],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
+    binaries=yt_binaries,
+    datas=yt_datas,
+    hiddenimports=yt_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

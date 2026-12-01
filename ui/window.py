@@ -269,6 +269,14 @@ class MainWindow(QMainWindow):
             "Нужен сервисам, которые соединяются по IP, а не по домену. "
             "Выключите, если какой-то сайт начал открываться хуже."
         )
+        self.force_tcp_check = QCheckBox(
+            "Force TCP для YouTube: блокировать QUIC (UDP 443) в браузерах"
+        )
+        self.force_tcp_check.setToolTip(
+            "Если видео заикается или останавливается, браузер переключается на TCP. "
+            "Правила брандмауэра создаются для Chrome/Edge/Firefox и удаляются при выходе. "
+            "После включения перезапустите браузер."
+        )
 
         form.addRow(self.quick_check)
         form.addRow(self.watchdog_check)
@@ -281,6 +289,7 @@ class MainWindow(QMainWindow):
         form.addRow(self.autostart_check)
         form.addRow(self.extra_check)
         form.addRow(self.ipset_check)
+        form.addRow(self.force_tcp_check)
         outer.addWidget(search_box)
 
         path_box = QGroupBox("Папка zapret-discord-youtube")
@@ -445,6 +454,7 @@ class MainWindow(QMainWindow):
         self.minimized_check.toggled.connect(self._apply_settings)
         self.extra_check.toggled.connect(self._apply_settings)
         self.ipset_check.toggled.connect(self._apply_settings)
+        self.force_tcp_check.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._apply_settings)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
 
@@ -467,6 +477,7 @@ class MainWindow(QMainWindow):
             self.autostart_check,
             self.extra_check,
             self.ipset_check,
+            self.force_tcp_check,
             self.auto_update_check,
         )
         for widget in widgets:
@@ -483,6 +494,7 @@ class MainWindow(QMainWindow):
             self.autostart_check.setChecked(settings.autostart)
             self.extra_check.setChecked(settings.extra_services)
             self.ipset_check.setChecked(settings.ipset_mode)
+            self.force_tcp_check.setChecked(settings.force_tcp)
             self.auto_update_check.setChecked(settings.auto_update)
         finally:
             for widget in widgets:
@@ -503,6 +515,7 @@ class MainWindow(QMainWindow):
             start_minimized=self.minimized_check.isChecked(),
             extra_services=self.extra_check.isChecked(),
             ipset_mode=self.ipset_check.isChecked(),
+            force_tcp=self.force_tcp_check.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
         )
         self._load_settings()

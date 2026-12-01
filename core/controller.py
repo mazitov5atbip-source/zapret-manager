@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, paths, probes, service_lists, telegram, updater
+from . import autostart, paths, probes, quic_block, service_lists, telegram, updater
 from .applog import FileLogger
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -190,6 +190,8 @@ class Controller(QObject):
         try:
             # Повторная страховка: задача могла стартовать процесс в последний момент.
             self.winws.kill_all("выход из приложения")
+            # Снимаем правила QUIC, чтобы они не остались после закрытия.
+            quic_block.apply(False, None)
         finally:
             self.logger.close()
 
@@ -299,6 +301,8 @@ class Controller(QObject):
         self._log("INFO", "Настройки сохранены")
         if {"ipset_mode", "extra_services"} & set(changes):
             self._submit("lists", self._prepare_lists, dedupe=True)
+        if "force_tcp" in changes:
+            self._submit("force-tcp", self._apply_force_tcp, dedupe=True)
         return settings
 
     def set_autostart(self, enabled: bool) -> tuple[bool, str]:
@@ -557,6 +561,9 @@ class Controller(QObject):
         if message:
             self._log("INFO", message)
 
+    def _apply_force_tcp(self) -> None:
+        quic_block.apply(self.config.settings.force_tcp, self._log)
+
     def _job_startup(self) -> None:
         if self.root is None or not self.strategies:
             self._set_status(STATUS_ERROR, "Нет доступных стратегий general*.bat")
@@ -567,6 +574,7 @@ class Controller(QObject):
         self.winws.stop_conflicting_service()
         self.winws.kill_all("запуск приложения")
         self._prepare_lists()
+        self._apply_force_tcp()
 
         last = self._strategy_by_key(self.config.last_strategy)
         if last is not None:
@@ -995,7 +1003,7 @@ class Controller(QObject):
                 f"Плановая полная проверка: {report.summary()}",
             )
             video_failed = any(
-                item.name == "YouTube Video CDN" and not item.ok
+                item.name.startswith("YouTube Video") and not item.ok
                 for item in report.results
             )
             if video_failed:

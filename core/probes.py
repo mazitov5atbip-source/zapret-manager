@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
+from . import youtube as youtube_probe
+
 _TARGET_RE = re.compile(r'^\s*([A-Za-z0-9_]+)\s*=\s*"([^"]+)"')
 _RESOLVE_LOCK = threading.Lock()
 _BASE_CACHE: tuple[float, bool] = (-1e9, False)
@@ -25,6 +27,8 @@ USER_AGENT = (
 )
 
 VIDEO_CDN_TAG = "YTCDN:"
+VIDEO_DATA_TAG = "YTDATA:"
+VIDEO_TAGS = (VIDEO_CDN_TAG, VIDEO_DATA_TAG)
 
 DEFAULT_PROBES: tuple[tuple[str, str, str, bool], ...] = (
     # (имя, url, группа, критичный)
@@ -34,6 +38,7 @@ DEFAULT_PROBES: tuple[tuple[str, str, str, bool], ...] = (
     ("YouTube", "https://www.youtube.com", "youtube", True),
     ("YouTube Images", "https://i.ytimg.com", "youtube", True),
     ("YouTube Video CDN", VIDEO_CDN_TAG, "youtube", True),
+    ("YouTube Video Data", VIDEO_DATA_TAG, "youtube", True),
     ("YouTube Short", "https://youtu.be", "youtube", False),
 )
 
@@ -142,7 +147,6 @@ class Report:
         return f"{rate}% ({self.succeeded}/{self.total}){avg}"
 
 
-VIDEO_CDN_TAG = "YTCDN:"
 _VIDEO_HOST_CACHE: dict[str, float | str] = {"at": 0.0, "host": ""}
 _VIDEO_LOCK = threading.Lock()
 _VIDEO_HOST_ERROR = ""
@@ -485,18 +489,33 @@ def check_targets(
     """Проверяет цели. full=False — только критичные (Discord API + YouTube)."""
     specs = build_probe_list(root, include_extra=include_extra)
     if not full:
-        # Быстрая проверка: только Discord/YouTube без тяжёлой проверки видео-CDN.
+        # Быстрая проверка: только Discord/YouTube без тяжёлых проверок видео.
         specs = [
             spec
             for spec in specs
-            if spec.critical and spec.url != VIDEO_CDN_TAG
+            if spec.critical and spec.url not in VIDEO_TAGS
         ]
     if not specs:
         return Report(results=[], base_ok=False)
 
+    if full:
+        # Получаем URL видео один раз до параллельных проб (кэшируется на час).
+        youtube_probe.prepare(max(timeout, 6.0))
+
     def runner(spec: ProbeSpec, seconds: float) -> ProbeResult:
         if spec.url == VIDEO_CDN_TAG:
             return _video_cdn_probe(seconds)
+        if spec.url == VIDEO_DATA_TAG:
+            ok, ms, error, _size = youtube_probe.check_download(seconds)
+            return ProbeResult(
+                name="YouTube Video Data",
+                url=VIDEO_DATA_TAG,
+                group="youtube",
+                critical=True,
+                ok=ok,
+                ms=ms,
+                error=error,
+            )
         if spec.url.upper().startswith("PING:"):
             host = spec.url.split(":", 1)[1]
             return _tcp_probe(spec.name, host, (443, 80, 53), seconds)
