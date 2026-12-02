@@ -13,7 +13,16 @@ from __future__ import annotations
 from pathlib import Path
 
 SERVICE_MARKER = "# zapret-manager: Telegram, WhatsApp, Instagram"
+EXCLUDE_MARKER = "# zapret-manager: служебные домены Microsoft/Minecraft"
 IPSET_PLACEHOLDER = "203.0.113.113/32"
+
+# Домены авторизации Microsoft/Minecraft: их нельзя трогать DPI-обходом,
+# иначе вход в Minecraft обрывается (RemoteHostClosedError).
+SAFE_EXCLUDE_DOMAINS: tuple[str, ...] = (
+    "minecraftservices.com",
+    "mojang.com",
+    "minecraft-services.net",
+)
 
 # Домены, которые имеет смысл гнать через hostlist-правила стратегий.
 SERVICE_DOMAINS: tuple[str, ...] = (
@@ -66,6 +75,39 @@ def ensure_service_domains(root: Path, domains: tuple[str, ...] = SERVICE_DOMAIN
         )
     except OSError as exc:
         return f"Не удалось обновить list-general-user.txt: {exc}"
+
+
+def ensure_exclude_domains(
+    root: Path, domains: tuple[str, ...] = SAFE_EXCLUDE_DOMAINS
+) -> str | None:
+    """Добавляет домены авторизации в list-exclude-user.txt.
+
+    DPI-обход на этих доменах рвёт TLS, и Minecraft не может войти в аккаунт.
+    Файл пользовательский и сохраняется при обновлении zapret.
+    """
+    lists_dir = root / "lists"
+    path = lists_dir / "list-exclude-user.txt"
+    try:
+        lists_dir.mkdir(parents=True, exist_ok=True)
+        text = ""
+        if path.is_file():
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        existing = {line.strip().lower() for line in text.splitlines()}
+        missing = [domain for domain in domains if domain.lower() not in existing]
+        if not missing:
+            return None
+        block = ("\n" if text.strip() else "") + (
+            "" if EXCLUDE_MARKER in text else EXCLUDE_MARKER + "\n"
+        )
+        block += "\n".join(missing) + "\n"
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(block)
+        return (
+            "В list-exclude-user.txt добавлены домены авторизации "
+            f"Microsoft/Minecraft: {len(missing)}"
+        )
+    except OSError as exc:
+        return f"Не удалось обновить list-exclude-user.txt: {exc}"
 
 
 def ipset_state(root: Path) -> str:

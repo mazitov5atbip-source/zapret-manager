@@ -693,6 +693,9 @@ class Controller(QObject):
             message = service_lists.ensure_service_domains(self.root)
             if message:
                 self._log("INFO", message)
+        message = service_lists.ensure_exclude_domains(self.root)
+        if message:
+            self._log("INFO", message)
         message = service_lists.set_ipset_mode(self.root, settings.ipset_mode)
         if message:
             self._log("INFO", message)
