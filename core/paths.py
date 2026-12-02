@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
 from ctypes import wintypes
@@ -13,6 +14,7 @@ from pathlib import Path
 APP_NAME = "ZapretManager"
 APP_TITLE = "Zapret Manager"
 MUTEX_NAME = "ZapretManager_SingleInstance_v1"
+PORTABLE_FLAGS = ("portable.flag", ".portable", "portable.txt")
 
 
 def is_frozen() -> bool:
@@ -39,17 +41,31 @@ def _is_dir_writable(path: Path) -> bool:
 
 @lru_cache(maxsize=1)
 def data_dir() -> Path:
-    """Папка для config.json и логов. Рядом с exe, если она доступна на запись."""
+    """Папка для config.json, логов и обновлений.
+
+    Обычно это %LOCALAPPDATA%\\ZapretManager — она не зависит от того, куда
+    переместили exe. Если рядом с exe лежит portable.flag (или .portable /
+    portable.txt), настройки хранятся рядом с exe, как в портативной сборке.
+    """
     base = app_dir()
-    if _is_dir_writable(base):
+    if not is_frozen():
         return base
-    fallback = Path(os.environ.get("APPDATA") or Path.home()) / APP_NAME
+    if any((base / flag).is_file() for flag in PORTABLE_FLAGS) and _is_dir_writable(base):
+        return base
+    fallback = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or Path.home()) / APP_NAME
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 
 
 def config_path() -> Path:
-    return data_dir() / "config.json"
+    path = data_dir() / "config.json"
+    legacy = app_dir() / "config.json"
+    if not path.is_file() and legacy != path and legacy.is_file():
+        try:
+            shutil.copy2(legacy, path)
+        except OSError:
+            pass
+    return path
 
 
 def logs_dir() -> Path:

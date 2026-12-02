@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QObject
-from PyQt6.QtGui import QAction, QActionGroup
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, QUrl
+from PyQt6.QtGui import QAction, QActionGroup, QDesktopServices
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from core import paths
 from core.controller import STATUS_LABELS, Controller
 from core.version import APP_NAME, APP_VERSION
 from . import icons
@@ -44,6 +47,8 @@ class TrayApp(QObject):
         self.autostart_action.setCheckable(True)
         self.autostart_action.setChecked(controller.config.settings.autostart)
         self.open_action = self.menu.addAction("Открыть окно логов и настроек")
+        self.program_action = self.menu.addAction("Открыть папку программы")
+        self.data_action = self.menu.addAction("Открыть папку данных")
         self.menu.addSeparator()
         self.quit_action = self.menu.addAction("Выход")
 
@@ -57,6 +62,12 @@ class TrayApp(QObject):
         self.update_action.triggered.connect(self.controller.install_update)
         self.telegram_action.triggered.connect(self._open_telegram_settings)
         self.open_action.triggered.connect(self.show_window)
+        self.program_action.triggered.connect(
+            lambda: self._open_folder(paths.app_dir())
+        )
+        self.data_action.triggered.connect(
+            lambda: self._open_folder(paths.data_dir())
+        )
         self.quit_action.triggered.connect(self.quit)
         self.autostart_action.toggled.connect(self._toggle_autostart)
         self.tray.activated.connect(self._on_activated)
@@ -154,6 +165,13 @@ class TrayApp(QObject):
     def _open_telegram_settings(self) -> None:
         self.show_window()
         self.window.focus_telegram()
+
+    def _open_folder(self, folder: Path) -> None:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (

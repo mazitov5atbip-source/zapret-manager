@@ -400,6 +400,32 @@ class MainWindow(QMainWindow):
         self.app_version_label.setObjectName("strategyName")
         updates_layout.addWidget(self.app_version_label)
 
+        location_row = QHBoxLayout()
+        location_label = QLabel(f"Папка программы: {paths.app_dir()}")
+        location_label.setObjectName("footer")
+        location_label.setWordWrap(True)
+        location_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        location_row.addWidget(location_label, 1)
+        open_program = QPushButton("Открыть")
+        open_program.setToolTip("Показать папку, из которой запущено приложение")
+        open_data = QPushButton("Данные")
+        open_data.setToolTip("Показать папку с config.json и логами")
+        location_row.addWidget(open_program)
+        location_row.addWidget(open_data)
+        updates_layout.addLayout(location_row)
+        open_program.clicked.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(paths.app_dir()))
+            )
+        )
+        open_data.clicked.connect(
+            lambda: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(paths.data_dir()))
+            )
+        )
+
         self.zapret_version_label = QLabel(
             f"Установленная версия zapret: {self.controller.zapret_version or 'неизвестно'}"
         )
