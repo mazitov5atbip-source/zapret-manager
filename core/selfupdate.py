@@ -127,21 +127,54 @@ def download(
     raise SelfUpdateError(f"Не удалось скачать обновление менеджера: {last_error}")
 
 
+def _clean_environment() -> dict[str, str]:
+    """Убирает служебные переменные PyInstaller, иначе новый exe считает себя
+    дочерним процессом старого и падает с ошибкой security validation."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("_PYI_") and key != "_MEIPASS2"
+    }
+
+
 def launch_update(new_exe: Path, target_exe: Path) -> Path:
     """Запускает скрипт, который заменит exe после выхода приложения."""
     script = Path(new_exe).parent / "zm-selfupdate.ps1"
     script.write_text(
-        "param([int]$WaitPid,[string]$NewExe,[string]$TargetExe,[string]$LogPath)\n"
-        "try { Wait-Process -Id $WaitPid -Timeout 90 -ErrorAction SilentlyContinue } catch {}\n"
-        "Start-Sleep -Milliseconds 900\n"
-        "try {\n"
-        "  Copy-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop\n"
-        "  Add-Content -LiteralPath $LogPath -Value ((Get-Date -Format o) + ' update copied') -Encoding utf8\n"
-        "  Start-Process -FilePath $TargetExe\n"
-        "} catch {\n"
-        "  Add-Content -LiteralPath $LogPath -Value ((Get-Date -Format o) + ' UPDATE FAILED: ' + $_.Exception.Message) -Encoding utf8\n"
-        "  Start-Process -FilePath $TargetExe -ErrorAction SilentlyContinue\n"
+        "param([int]$WaitPid,[int]$ParentPid,[string]$NewExe,[string]$TargetExe,[string]$LogPath)\n"
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "function Write-Log([string]$Text) {\n"
+        "  Add-Content -LiteralPath $LogPath -Value ((Get-Date -Format o) + ' ' + $Text) -Encoding utf8\n"
         "}\n"
+        "try { Wait-Process -Id $WaitPid -Timeout 120 -ErrorAction SilentlyContinue } catch {}\n"
+        "if ($ParentPid -gt 0 -and $ParentPid -ne $WaitPid) {\n"
+        "  try { Wait-Process -Id $ParentPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}\n"
+        "}\n"
+        "for ($i = 0; $i -lt 60; $i++) {\n"
+        "  try {\n"
+        "    $stream = [System.IO.File]::Open($TargetExe, 'Open', 'ReadWrite', 'None')\n"
+        "    $stream.Close()\n"
+        "    break\n"
+        "  } catch { Start-Sleep -Milliseconds 500 }\n"
+        "}\n"
+        "Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -eq '_MEIPASS2' } | ForEach-Object {\n"
+        "  Remove-Item -LiteralPath ('Env:' + $_.Name) -ErrorAction SilentlyContinue\n"
+        "}\n"
+        "$copied = $false\n"
+        "for ($i = 0; $i -lt 30; $i++) {\n"
+        "  try {\n"
+        "    Copy-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop\n"
+        "    $copied = $true\n"
+        "    break\n"
+        "  } catch { Start-Sleep -Milliseconds 500 }\n"
+        "}\n"
+        "if ($copied) {\n"
+        "  Write-Log 'update copied'\n"
+        "} else {\n"
+        "  Write-Log 'UPDATE FAILED: target file is still locked'\n"
+        "}\n"
+        "Start-Process -FilePath $TargetExe\n"
+        "Start-Sleep -Seconds 3\n"
         "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
         encoding="utf-8",
     )
@@ -158,6 +191,8 @@ def launch_update(new_exe: Path, target_exe: Path) -> Path:
             str(script),
             "-WaitPid",
             str(os.getpid()),
+            "-ParentPid",
+            str(os.getppid()),
             "-NewExe",
             str(new_exe),
             "-TargetExe",
@@ -167,6 +202,7 @@ def launch_update(new_exe: Path, target_exe: Path) -> Path:
         ],
         creationflags=0x08000000,
         close_fds=True,
+        env=_clean_environment(),
     )
     return script
 
