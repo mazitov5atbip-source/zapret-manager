@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.4.0.4**
+**Версия: 1.4.0.5**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -16,10 +16,19 @@ Discord/YouTube и переподключается при сбоях. Живё�
 ## Правило версий
 
 Последняя цифра версии увеличивается на 1 после **каждой** правки приложения:
-`1.3.0.1` → `1.3.0.2` → `1.4.0.4` и так далее. Версия задаётся в двух местах —
+`1.3.0.1` → `1.3.0.2` → `1.4.0.5` и так далее. Версия задаётся в двух местах —
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
+
+## Что нового в 1.4.0.5
+
+- **Окончательно исправлен перезапуск после самообновления.** Новый exe
+  запускается с PYINSTALLER_RESET_ENVIRONMENT=1 — это официальный способ
+  PyInstaller перезапустить onefile-приложение, он сбрасывает все служебные
+  переменные и убирает ошибку «invalid originating onefile parent process».
+- Обновление с 1.4.0.1–1.4.0.3 может один раз показать эту ошибку: закройте её и
+  запустите ZapretManager.exe вручную. Дальше обновления проходят чисто.
 
 ## Что нового в 1.4.0.4
 
@@ -376,10 +385,12 @@ python app.py --version                         # версия приложен�
 python app.py --list-strategies                 # что распарсилось из батов
 python app.py --selftest                        # права, папка, интернет, пробы
 python app.py --selftest --root "D:\zapret"     # с явной папкой
+python app.py --update                          # тихо обновить zapret и менеджер
 ```
 
 Дополнительные флаги: `--root <path>`, `--no-elevate` (запуск GUI без UAC, только
-для отладки), `--autostart` (старт в трее без окна), `--version`,
+для отладки), `--autostart` (старт в трее без окна), `--update` (обновление без
+показа окна), `--version`,
 `--report <file>` (сохранить вывод `--selftest` в файл — удобно для windowed-exe).
 
 ## Решение проблем
@@ -442,7 +453,7 @@ zapret-manager/
     updater.py           проверка/скачивание/установка релизов zapret
     selfupdate.py        самообновление менеджера с GitHub
     telegram.py          разбор и проверка MTProto/SOCKS-прокси
-    version.py           версия приложения (1.4.0.4)
+    version.py           версия приложения (1.4.0.5)
     autostart.py         Планировщик заданий Windows + ремонт задачи
     applog.py            файловый лог
   ui/
@@ -454,7 +465,7 @@ zapret-manager/
   tools/relaunch.ps1     перезапуск с правами администратора
   ZapretManager.spec     onefile-сборка с requireAdministrator
   ZapretManagerOnedir.spec  onedir-сборка
-  version_info.txt       версия exe 1.4.0.4 (свойства файла)
+  version_info.txt       версия exe 1.4.0.5 (свойства файла)
   build.ps1, build.bat   сборка onefile
   build-onedir.ps1       сборка onedir
   install.ps1            установка в %LOCALAPPDATA% + ярлык на Рабочем столе

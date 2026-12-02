@@ -110,6 +110,7 @@ def main() -> int:
     list_only = "--list-strategies" in args
     selftest = "--selftest" in args
     autostart_mode = "--autostart" in args
+    update_mode = "--update" in args
     no_elevate = "--no-elevate" in args
     report_arg = _arg_value(args, "--report")
 
@@ -152,12 +153,12 @@ def main() -> int:
         return 1
 
     try:
-        return _run_gui(root_arg, autostart_mode)
+        return _run_gui(root_arg, autostart_mode, update_mode)
     finally:
         instance.release()
 
 
-def _run_gui(root_arg: str | None, autostart_mode: bool) -> int:
+def _run_gui(root_arg: str | None, autostart_mode: bool, update_mode: bool = False) -> int:
     from PyQt6.QtCore import QTimer
     from PyQt6.QtGui import QFont
     from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
@@ -208,6 +209,15 @@ def _run_gui(root_arg: str | None, autostart_mode: bool) -> int:
 
     controller.start()
     app.aboutToQuit.connect(controller.shutdown)
+
+    if update_mode:
+        # Тихий режим обновления: проверить zapret, затем обновить менеджер.
+        window.hide()
+        if tray is not None:
+            tray.tray.hide()
+        QTimer.singleShot(2500, controller.update_all)
+        QTimer.singleShot(180_000, app.quit)
+        return app.exec()
 
     if root is None:
         window.show()

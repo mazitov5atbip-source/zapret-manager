@@ -173,12 +173,15 @@ def launch_update(new_exe: Path, target_exe: Path) -> Path:
         "} else {\n"
         "  Write-Log 'UPDATE FAILED: target file is still locked'\n"
         "}\n"
+        "$env:PYINSTALLER_RESET_ENVIRONMENT = '1'\n"
         "Start-Process -FilePath $TargetExe\n"
         "Start-Sleep -Seconds 3\n"
         "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
         encoding="utf-8",
     )
     log_path = Path(new_exe).parent / "selfupdate.log"
+    environment = _clean_environment()
+    environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     subprocess.Popen(
         [
             "powershell",
@@ -202,7 +205,7 @@ def launch_update(new_exe: Path, target_exe: Path) -> Path:
         ],
         creationflags=0x08000000,
         close_fds=True,
-        env=_clean_environment(),
+        env=environment,
     )
     return script
 
