@@ -149,18 +149,67 @@ def _load_game_filter(root: Path) -> tuple[str, str]:
     return tcp, udp
 
 
+def _youtube_ws(root: Path) -> tuple[str, str]:
+    """Параметры YouTube WS из utils/youtube_ws.enabled (как в service.bat)."""
+    path = root / "utils" / "youtube_ws.enabled"
+    mode = ""
+    if path.is_file():
+        try:
+            for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip().lower() == "mode":
+                    mode = value.strip().lower()
+                    break
+        except OSError:
+            pass
+    actions = {
+        "ws-fake": (
+            "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:"
+            "ip_id=zero:repeats=5 "
+            "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero"
+        ),
+        "ws-disorder": "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+        "ws-disorder2": (
+            "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"
+        ),
+    }
+    selected = actions.get(mode)
+    if selected is None:
+        return "", ""
+    lua = root / "lua"
+    options = (
+        "--wf-tcp-empty=1 --ipcache-hostname=1 "
+        f'--lua-init=@"{lua / "wssize-compensate.lua"}" '
+        f'--lua-init=@"{lua / "wssize-retry.lua"}"'
+    )
+    if mode == "ws-fake":
+        options += " --blob=gz:0x00000000"
+    profile = (
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+        "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry "
+        "--lua-desync=wssize_compensate --in-range=x "
+        "--lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello "
+        f"{selected} --new"
+    )
+    return options, profile
+
+
 def _expand(text: str, root: Path) -> tuple[str, list[str]]:
     warnings: list[str] = []
     bin_dir = root / "bin"
     lists_dir = root / "lists"
     tcp, udp = _load_game_filter(root)
+    ws_options, ws_profile = _youtube_ws(root)
 
     values = {
         "BIN": str(bin_dir) + os.sep,
         "LISTS": str(lists_dir) + os.sep,
+        "LUA": str(root / "lua") + os.sep,
         "GameFilterTCP": tcp,
         "GameFilterUDP": udp,
         "GameFilter": tcp,
+        "YoutubeWSOptions": ws_options,
+        "YoutubeWSProfile": ws_profile,
         "ROOT": str(root) + os.sep,
     }
 

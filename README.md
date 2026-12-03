@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.5.0.0**
+**Версия: 1.5.0.1**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -16,10 +16,18 @@ Discord/YouTube и переподключается при сбоях. Живё�
 ## Правило версий
 
 Последняя цифра версии увеличивается на 1 после **каждой** правки приложения:
-`1.3.0.1` → `1.3.0.2` → `1.5.0.0` и так далее. Версия задаётся в двух местах —
+`1.3.0.1` → `1.3.0.2` → `1.5.0.1` и так далее. Версия задаётся в двух местах —
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
+
+## Что нового в 1.5.0.1
+
+- **Исправлена работа после обновления zapret на новую ветку с `winws2.exe`.**
+  Переменная `%LUA%` теперь раскрывается в полный путь к `lua\blobs.lua`,
+  `zapret-lib.lua` и `zapret-antidpi.lua`. Раньше она превращалась в пустую
+  строку, winws2 падал с `LUA file '/usr/bin/blobs.lua' not accessible`,
+  и все стратегии считались нерабочими.
 
 ## Что нового в 1.5.0.0
 
@@ -501,7 +509,7 @@ zapret-manager/
     selfupdate.py        самообновление менеджера с GitHub
     bcu.py               Bulk Crap Uninstaller: скачивание и запуск
     telegram.py          разбор и проверка MTProto/SOCKS-прокси
-    version.py           версия приложения (1.5.0.0)
+    version.py           версия приложения (1.5.0.1)
     autostart.py         Планировщик заданий Windows + ремонт задачи
     applog.py            файловый лог
   ui/
@@ -513,7 +521,7 @@ zapret-manager/
   tools/relaunch.ps1     перезапуск с правами администратора
   ZapretManager.spec     onefile-сборка с requireAdministrator
   ZapretManagerOnedir.spec  onedir-сборка
-  version_info.txt       версия exe 1.5.0.0 (свойства файла)
+  version_info.txt       версия exe 1.5.0.1 (свойства файла)
   build.ps1, build.bat   сборка onefile
   build-onedir.ps1       сборка onedir
   install.ps1            установка в %LOCALAPPDATA% + ярлык на Рабочем столе
