@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import paths, telegram, updater
+from core import bcu, paths, telegram, updater
 from core.controller import (
     STATUS_ACTIVE,
     STATUS_ERROR,
@@ -149,6 +149,20 @@ class MainWindow(QMainWindow):
             self.service_labels[key] = pill
             services_row.addWidget(pill)
         services_row.addStretch(1)
+        self.menu_button = QPushButton("⋮")
+        self.menu_button.setObjectName("menuButton")
+        self.menu_button.setFixedSize(32, 32)
+        self.menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.menu_button.setToolTip("Меню: стратегии, настройки, логи")
+        self.menu_button.setStyleSheet(
+            "QPushButton#menuButton {"
+            "background:#f1f5f9; color:#475569; border:1px solid #e2e8f0;"
+            "border-radius:16px; font-size:18px; font-weight:700; padding:0;"
+            "}"
+            "QPushButton#menuButton:hover { background:#e2e8f0; }"
+        )
+        self.menu_button.clicked.connect(self._show_menu)
+        services_row.addWidget(self.menu_button)
         root_layout.addLayout(services_row)
 
         # --- кнопки
@@ -162,17 +176,12 @@ class MainWindow(QMainWindow):
         self.cancel_button = QPushButton("Отменить перебор")
         self.cancel_button.hide()
         self.rescan_button = QPushButton("Обновить список")
-        self.update_button = QPushButton("Обновить")
-        self.update_button.setToolTip(
-            "Проверить обновление zapret и Zapret Manager, установить по порядку"
-        )
         for button in (
             self.bench_button,
             self.reconnect_button,
             self.stop_button,
             self.cancel_button,
             self.rescan_button,
-            self.update_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -217,14 +226,31 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_strategies_tab(), "Стратегии")
         self.tabs.addTab(self._build_logs_tab(), "Логи")
         self.tabs.addTab(self._build_settings_tab(), "Настройки")
+        self.tabs.tabBar().hide()
+        self.tabs.currentChanged.connect(lambda _index: self._update_menu_state())
         root_layout.addWidget(self.tabs, 1)
 
+        footer_row = QHBoxLayout()
+        footer_row.setSpacing(10)
         footer = QLabel(
             "Приложение работает в системном трее. Закрытие окна не останавливает обход."
         )
         footer.setObjectName("footer")
         footer.setWordWrap(True)
-        root_layout.addWidget(footer)
+        footer_row.addWidget(footer, 1)
+        self.update_button = QPushButton("Обновить")
+        self.update_button.setObjectName("updateButton")
+        self.update_button.setToolTip(
+            "Проверить и установить обновления zapret и Zapret Manager"
+        )
+        self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_button.clicked.connect(self.controller.update_all)
+        self._style_update_button(False)
+        footer_row.addWidget(
+            self.update_button, 0, Qt.AlignmentFlag.AlignRight
+        )
+        root_layout.addLayout(footer_row)
+        self._refresh_bcu()
 
     def _build_strategies_tab(self) -> QWidget:
         widget = QWidget()
@@ -472,6 +498,27 @@ class MainWindow(QMainWindow):
         updates_layout.addWidget(self.auto_update_check)
         outer.addWidget(updates_box)
 
+        self.bcu_box = QGroupBox("Удаление программ (Bulk Crap Uninstaller)")
+        bcu_layout = QVBoxLayout(self.bcu_box)
+        bcu_layout.setSpacing(8)
+        bcu_note = QLabel(
+            "Дополнение для пакетного удаления программ. В Lite-версии "
+            "скачивается по кнопке, в Full уже лежит в tools\\BCUninstaller."
+        )
+        bcu_note.setObjectName("footer")
+        bcu_note.setWordWrap(True)
+        bcu_layout.addWidget(bcu_note)
+        bcu_row = QHBoxLayout()
+        self.bcu_status_label = QLabel("Проверка…")
+        self.bcu_status_label.setObjectName("footer")
+        self.bcu_status_label.setWordWrap(True)
+        bcu_row.addWidget(self.bcu_status_label, 1)
+        self.bcu_button = QPushButton("Скачать BCU")
+        self.bcu_button.setObjectName("primary")
+        bcu_row.addWidget(self.bcu_button)
+        bcu_layout.addLayout(bcu_row)
+        outer.addWidget(self.bcu_box)
+
         self.telegram_box = QGroupBox("Telegram")
         telegram_layout = QVBoxLayout(self.telegram_box)
         telegram_layout.setSpacing(8)
@@ -559,7 +606,6 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.controller.stop_bypass)
         self.cancel_button.clicked.connect(self.controller.cancel_benchmark)
         self.rescan_button.clicked.connect(self.controller.rescan)
-        self.update_button.clicked.connect(self.controller.update_all)
         self.apply_button.clicked.connect(self._apply_selected)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self._apply_selected())
@@ -588,8 +634,10 @@ class MainWindow(QMainWindow):
         self.force_tcp_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._apply_settings)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
+        self.bcu_button.clicked.connect(self._bcu_action)
 
         self.controller.update_available.connect(self._on_update_available)
+        self.controller.bcu_changed.connect(self._on_bcu_changed)
         self.controller.zapret_version_changed.connect(self._on_zapret_version)
         self.controller.telegram_status.connect(self._on_telegram_status)
         self.controller.services_changed.connect(self._update_services)
@@ -704,6 +752,97 @@ class MainWindow(QMainWindow):
     def _refresh_update_button(self) -> None:
         pending = self._manager_update or self._zapret_update
         self.update_button.setText(f"Обновить {pending}" if pending else "Обновить")
+        self._style_update_button(bool(pending))
+
+    def _style_update_button(self, pending: bool) -> None:
+        if pending:
+            self.update_button.setStyleSheet(
+                "QPushButton#updateButton {"
+                "background:#16a34a; color:#ffffff; border:1px solid #15803d;"
+                "border-radius:8px; padding:6px 14px; font-weight:600;"
+                "}"
+                "QPushButton#updateButton:hover { background:#15803d; }"
+            )
+        else:
+            self.update_button.setStyleSheet(
+                "QPushButton#updateButton {"
+                "background:#e2e8f0; color:#475569; border:1px solid #cbd5e1;"
+                "border-radius:8px; padding:6px 14px; font-weight:600;"
+                "}"
+                "QPushButton#updateButton:hover { background:#cbd5e1; }"
+            )
+
+    def _show_menu(self) -> None:
+        menu = QMenu(self)
+        current = self.tabs.currentIndex()
+        strategies = menu.addAction("Стратегии")
+        strategies.setCheckable(True)
+        strategies.setChecked(current == 0)
+        menu.addSeparator()
+        settings = menu.addAction("Настройки")
+        settings.setCheckable(True)
+        settings.setChecked(current == 2)
+        logs = menu.addAction("Логи")
+        logs.setCheckable(True)
+        logs.setChecked(current == 1)
+        chosen = menu.exec(
+            self.menu_button.mapToGlobal(self.menu_button.rect().bottomRight())
+        )
+        if chosen == strategies:
+            self.tabs.setCurrentIndex(0)
+        elif chosen == settings:
+            self.tabs.setCurrentIndex(2)
+        elif chosen == logs:
+            self.tabs.setCurrentIndex(1)
+
+    def _update_menu_state(self) -> None:
+        names = {0: "Стратегии", 1: "Логи", 2: "Настройки"}
+        current = names.get(self.tabs.currentIndex())
+        if current:
+            self.menu_button.setToolTip(f"Меню (открыто: {current})")
+
+    def _refresh_bcu(self) -> None:
+        executable = bcu.find_executable()
+        if executable is not None:
+            version = bcu.installed_version()
+            title = "Bulk Crap Uninstaller установлен"
+            if version:
+                title += f" {version}"
+            title += f"\n{executable.parent}"
+            self.bcu_status_label.setText(title)
+            self.bcu_button.setText("Открыть BCU")
+        else:
+            self.bcu_status_label.setText(
+                "Не установлен. Портативная версия ~80 МБ, без .NET и установки."
+            )
+            self.bcu_button.setText("Скачать BCU")
+        self.bcu_button.setEnabled(True)
+
+    def _on_bcu_changed(self, _installed: bool) -> None:
+        self._refresh_bcu()
+
+    def _bcu_action(self) -> None:
+        if bcu.is_installed():
+            try:
+                bcu.launch()
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "Bulk Crap Uninstaller", str(exc))
+            return
+        self.bcu_button.setEnabled(False)
+        self.bcu_button.setText("Скачивание…")
+        self.controller.install_bcu()
+
+    def open_bcu(self) -> None:
+        if bcu.is_installed():
+            self._bcu_action()
+            return
+        self.tabs.setCurrentIndex(2)
+        self.settings_scroll.ensureWidgetVisible(self.bcu_box)
+        QMessageBox.information(
+            self,
+            "Bulk Crap Uninstaller",
+            "Дополнение не установлено. Нажмите «Скачать BCU» в настройках.",
+        )
 
     def _on_zapret_version(self, version: str) -> None:
         self.zapret_version_label.setText(

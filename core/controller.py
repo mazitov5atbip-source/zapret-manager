@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, conflicts, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
+from . import autostart, bcu, conflicts, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
 from .applog import FileLogger
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -71,6 +71,7 @@ class Controller(QObject):
     telegram_status = pyqtSignal(str, str)  # level, message
     services_changed = pyqtSignal(object)  # {"discord": bool, ...}
     manager_update_available = pyqtSignal(object)
+    bcu_changed = pyqtSignal(bool)
     quit_requested = pyqtSignal()
 
     def __init__(self, config: Config, root: Path | None) -> None:
@@ -358,6 +359,29 @@ class Controller(QObject):
 
     def install_manager_update(self) -> None:
         self._submit("manager-install", self._job_install_manager, dedupe=True)
+
+    def install_bcu(self) -> None:
+        self._submit("bcu-install", self._job_install_bcu, dedupe=True)
+
+    def _job_install_bcu(self) -> None:
+        if self._stop.is_set():
+            return
+        self._log("INFO", "BCU: поиск портативной версии на GitHub…")
+        try:
+            release = bcu.fetch_portable()
+            size_mb = release.size / (1024 * 1024)
+            self._log(
+                "INFO",
+                f"BCU: {release.tag}, {release.asset_name} ({size_mb:.0f} МБ)",
+            )
+            bcu.install(release, self._log)
+        except Exception as exc:  # noqa: BLE001
+            self._log("ERROR", f"BCU: {exc}")
+            self._notify("error", "Zapret Manager", f"BCU: {exc}")
+            self.bcu_changed.emit(bcu.is_installed())
+            return
+        self._notify("info", "Zapret Manager", "Bulk Crap Uninstaller установлен")
+        self.bcu_changed.emit(True)
 
     def update_all(self) -> None:
         """Проверить и обновить zapret, затем сам Zapret Manager."""

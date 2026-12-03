@@ -40,7 +40,7 @@ def _emit(text: str = "") -> None:
 
 
 def _diagnostics(root_arg: str | None, list_only: bool) -> int:
-    from core import paths, probes
+    from core import bcu, paths, probes
     from core.strategies import scan_strategies
     from core.version import APP_NAME, APP_VERSION
 
@@ -89,6 +89,8 @@ def _diagnostics(root_arg: str | None, list_only: bool) -> int:
 
     has_exe = (root / "bin" / "winws.exe").is_file() or (root / "bin" / "winws2.exe").is_file()
     _emit(f"winws.exe   : {'есть' if has_exe else 'НЕТ'}")
+    executable = bcu.find_executable()
+    _emit(f"BCU         : {'есть — ' + str(executable) if executable else 'нет'}")
     base = probes.base_internet_ok()
     _emit(f"интернет    : {'есть' if base else 'НЕТ'} (TCP 1.1.1.1/8.8.8.8)")
     if base:
