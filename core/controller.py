@@ -98,6 +98,8 @@ class Controller(QObject):
         self._watchdog_round = 0
         self._video_fail_streak = 0
         self._last_conflict_check = 0.0
+        self._last_game_check = 0.0
+        self._game_server_ok: bool | None = None
         self._conflict_seen: set[str] = set()
         self._last_switch_at = 0.0
         self._shutdown_done = False
@@ -314,6 +316,8 @@ class Controller(QObject):
         self._log("INFO", "Настройки сохранены")
         if {"ipset_mode", "extra_services"} & set(changes):
             self._submit("lists", self._prepare_lists, dedupe=True)
+        if "minecraft_server" in changes:
+            self._submit("game-check", self._job_check_game_server, dedupe=True)
         if "force_tcp" in changes:
             self._submit("force-tcp", self._apply_force_tcp, dedupe=True)
         return settings
@@ -720,6 +724,15 @@ class Controller(QObject):
         message = service_lists.ensure_exclude_domains(self.root)
         if message:
             self._log("INFO", message)
+        server = settings.minecraft_server.strip()
+        if server:
+            parsed = probes.parse_server_address(server)
+            if parsed:
+                message = service_lists.ensure_exclude_domains(
+                    self.root, (parsed[0],)
+                )
+                if message:
+                    self._log("INFO", message)
         message = service_lists.set_ipset_mode(self.root, settings.ipset_mode)
         if message:
             self._log("INFO", message)
@@ -786,6 +799,33 @@ class Controller(QObject):
         self._conflict_seen = messages
         self._last_conflict_check = time.monotonic()
 
+    def _job_check_game_server(self) -> None:
+        address = self.config.settings.minecraft_server.strip()
+        if not address:
+            self._last_game_check = time.monotonic()
+            return
+        timeout = min(10.0, max(3.0, self.config.settings.request_timeout))
+        ok, ms, error = probes.check_game_server(address, timeout)
+        if ok:
+            self._log(
+                "INFO",
+                f"Игровой сервер {address}: доступен ({ms:.0f} мс)",
+            )
+            if self._game_server_ok is False:
+                self._notify(
+                    "info", "Zapret Manager", f"Сервер {address} снова доступен"
+                )
+        else:
+            self._log("WARN", f"Игровой сервер {address}: недоступен — {error}")
+            if self._game_server_ok is not False:
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    f"Сервер {address} недоступен: {error}",
+                )
+        self._game_server_ok = ok
+        self._last_game_check = time.monotonic()
+
     def _job_startup(self) -> None:
         if self.root is None or not self.strategies:
             self._set_status(STATUS_ERROR, "Нет доступных стратегий general*.bat")
@@ -799,6 +839,7 @@ class Controller(QObject):
         self._prune_winws_logs()
         self._apply_force_tcp()
         self._job_check_conflicts()
+        self._job_check_game_server()
         if self.config.settings.autostart:
             ok, message = autostart.repair_if_needed()
             self._log("INFO" if ok else "WARN", f"Автозапуск: {message}")
@@ -1298,6 +1339,8 @@ class Controller(QObject):
             return
         if time.monotonic() - self._last_conflict_check > 300:
             self._job_check_conflicts()
+        if time.monotonic() - self._last_game_check > 300:
+            self._job_check_game_server()
         settings = self.config.settings
         if not settings.watchdog_enabled:
             return

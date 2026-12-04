@@ -91,6 +91,17 @@ def _diagnostics(root_arg: str | None, list_only: bool) -> int:
     _emit(f"winws.exe   : {'есть' if has_exe else 'НЕТ'}")
     executable = bcu.find_executable()
     _emit(f"BCU         : {'есть — ' + str(executable) if executable else 'нет'}")
+    server = ""
+    try:
+        from core.config import Config
+
+        server = Config(cfg_path).settings.minecraft_server.strip()
+    except Exception:  # noqa: BLE001
+        server = ""
+    if server:
+        ok, ms, error = probes.check_game_server(server, 5.0)
+        state = f"доступен ({ms:.0f} мс)" if ok else f"НЕДОСТУПЕН — {error}"
+        _emit(f"Сервер MC   : {server} — {state}")
     base = probes.base_internet_ok()
     _emit(f"интернет    : {'есть' if base else 'НЕТ'} (TCP 1.1.1.1/8.8.8.8)")
     if base:

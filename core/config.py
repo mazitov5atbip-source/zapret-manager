@@ -30,6 +30,8 @@ class Settings:
     force_tcp: bool = False
     # Устанавливать обновления zapret с GitHub без подтверждения.
     auto_update: bool = False
+    # Игровой сервер для проверки доступности: host:port (например, Minecraft).
+    minecraft_server: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "Settings":

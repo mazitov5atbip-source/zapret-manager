@@ -384,6 +384,48 @@ def build_probe_list(root: Path | None, include_extra: bool = True) -> list[Prob
     return specs
 
 
+def parse_server_address(
+    value: str, default_port: int = 25565
+) -> tuple[str, int] | None:
+    """Разбирает 'host', 'host:port' или '[ipv6]:port'."""
+    text = value.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            return None
+        host = text[1:end]
+        rest = text[end + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, default_port
+    if text.count(":") == 1:
+        host, port_text = text.rsplit(":", 1)
+        if host and port_text.isdigit():
+            return host, int(port_text)
+    if text.isdigit():
+        return "127.0.0.1", int(text)
+    return text, default_port
+
+
+def check_game_server(
+    address: str, timeout: float = 5.0
+) -> tuple[bool, float | None, str]:
+    """TCP-проверка игрового сервера (Minecraft и т.п.)."""
+    parsed = parse_server_address(address)
+    if parsed is None:
+        return False, None, "адрес не задан"
+    host, port = parsed
+    started = time.perf_counter()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            elapsed = (time.perf_counter() - started) * 1000
+            return True, elapsed, ""
+    except OSError as exc:
+        return False, None, str(exc)
+
+
 def base_internet_ok(timeout: float = 2.0, cache_seconds: float = 4.0) -> bool:
     """Проверка наличия интернета по TCP до публичных DNS (не ICMP)."""
     global _BASE_CACHE

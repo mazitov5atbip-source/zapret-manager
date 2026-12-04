@@ -384,6 +384,14 @@ class MainWindow(QMainWindow):
             "Нужен сервисам, которые соединяются по IP, а не по домену. "
             "Выключите, если какой-то сайт начал открываться хуже."
         )
+        self.minecraft_edit = QLineEdit()
+        self.minecraft_edit.setPlaceholderText(
+            "host:port, например gtnh-tst.jdi.su:25565"
+        )
+        self.minecraft_edit.setToolTip(
+            "Необязательно. TCP-проверка игрового сервера при старте и в watchdog; "
+            "хост добавляется в исключения zapret."
+        )
 
         form.addRow(self.quick_check)
         form.addRow(self.watchdog_check)
@@ -396,6 +404,7 @@ class MainWindow(QMainWindow):
         form.addRow(self.autostart_check)
         form.addRow(self.extra_check)
         form.addRow(self.ipset_check)
+        form.addRow("Игровой сервер", self.minecraft_edit)
         outer.addWidget(search_box)
 
         path_box = QGroupBox("Папка zapret-discord-youtube")
@@ -634,6 +643,7 @@ class MainWindow(QMainWindow):
         self.force_tcp_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._apply_settings)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
+        self.minecraft_edit.editingFinished.connect(self._apply_settings)
         self.bcu_button.clicked.connect(self._bcu_action)
 
         self.controller.update_available.connect(self._on_update_available)
@@ -665,6 +675,7 @@ class MainWindow(QMainWindow):
             self.ipset_check,
             self.force_tcp_switch,
             self.auto_update_check,
+            self.minecraft_edit,
         )
         for widget in widgets:
             widget.blockSignals(True)
@@ -683,6 +694,7 @@ class MainWindow(QMainWindow):
             self.force_tcp_switch.setChecked(settings.force_tcp)
             self._update_force_tcp_state(settings.force_tcp)
             self.auto_update_check.setChecked(settings.auto_update)
+            self.minecraft_edit.setText(settings.minecraft_server)
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
@@ -709,6 +721,7 @@ class MainWindow(QMainWindow):
             ipset_mode=self.ipset_check.isChecked(),
             force_tcp=self.force_tcp_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
+            minecraft_server=self.minecraft_edit.text().strip(),
         )
         self._load_settings()
 
