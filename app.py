@@ -256,6 +256,16 @@ QWidget {
 QMainWindow, QDialog {
     background: #f1f5f9;
 }
+QLabel#appTitle {
+    font-size: 14pt;
+    font-weight: 700;
+    color: #0f172a;
+}
+QFrame#sidebar {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+}
 QFrame#statusCard {
     background: #ffffff;
     border: 1px solid #e2e8f0;

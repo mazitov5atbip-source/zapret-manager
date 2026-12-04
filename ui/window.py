@@ -69,7 +69,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — обход DPI")
         self.setWindowIcon(tray_icon)
         self.resize(980, 690)
-        self.setMinimumSize(820, 560)
+        self.setMinimumSize(960, 620)
 
         self._build_ui()
         self._connect_signals()
@@ -84,47 +84,81 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(18, 16, 18, 12)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(16, 14, 16, 10)
+        root_layout.setSpacing(10)
 
-        # --- карточка статуса
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        title = QLabel(f"{APP_NAME} {APP_VERSION}")
+        title.setObjectName("appTitle")
+        subtitle = QLabel("обход DPI")
+        subtitle.setObjectName("footer")
+        header.addWidget(title)
+        header.addWidget(subtitle)
+        header.addStretch(1)
+        self.menu_button = QPushButton("☰")
+        self.menu_button.setObjectName("menuButton")
+        self.menu_button.setFixedSize(40, 40)
+        self.menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.menu_button.setToolTip("Меню: стратегии, настройки, логи")
+        self.menu_button.setStyleSheet(
+            "QPushButton#menuButton {"
+            "background:#1d4ed8; color:#ffffff; border:none;"
+            "border-radius:20px; font-size:20px; font-weight:700; padding:0;"
+            "}"
+            "QPushButton#menuButton:hover { background:#1e40af; }"
+            "QPushButton#menuButton:pressed { background:#1e3a8a; }"
+        )
+        self.menu_button.clicked.connect(self._show_menu)
+        header.addWidget(self.menu_button)
+        root_layout.addLayout(header)
+
+        content = QHBoxLayout()
+        content.setSpacing(12)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(330)
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(12, 12, 12, 12)
+        side.setSpacing(12)
+
         card = QFrame()
         card.setObjectName("statusCard")
-        card_layout = QHBoxLayout(card)
-        card_layout.setContentsMargins(18, 14, 18, 14)
-        card_layout.setSpacing(14)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(5)
 
+        status_top = QHBoxLayout()
+        status_top.setSpacing(10)
         self.status_dot = QLabel()
         self.status_dot.setFixedSize(20, 20)
-
-        text_layout = QVBoxLayout()
-        text_layout.setSpacing(2)
         self.status_label = QLabel("Остановлено")
         self.status_label.setObjectName("statusTitle")
+        self.status_label.setWordWrap(True)
+        status_top.addWidget(self.status_dot)
+        status_top.addWidget(self.status_label, 1)
+        card_layout.addLayout(status_top)
+
         self.detail_label = QLabel("Приложение запущено")
         self.detail_label.setObjectName("statusDetail")
         self.detail_label.setWordWrap(True)
-        text_layout.addWidget(self.status_label)
-        text_layout.addWidget(self.detail_label)
+        card_layout.addWidget(self.detail_label)
 
-        strategy_layout = QVBoxLayout()
-        strategy_layout.setSpacing(2)
+        card_layout.addSpacing(4)
         caption = QLabel("ТЕКУЩАЯ СТРАТЕГИЯ")
         caption.setObjectName("caption")
+        card_layout.addWidget(caption)
         self.strategy_label = QLabel("—")
         self.strategy_label.setObjectName("strategyName")
-        self.strategy_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        strategy_layout.addWidget(caption)
-        strategy_layout.addWidget(self.strategy_label)
+        self.strategy_label.setWordWrap(True)
+        card_layout.addWidget(self.strategy_label)
+        side.addWidget(card)
 
-        card_layout.addWidget(self.status_dot)
-        card_layout.addLayout(text_layout, 1)
-        card_layout.addLayout(strategy_layout, 0)
-
-        root_layout.addWidget(card)
-
+        services_box = QGroupBox("Сервисы")
+        services_layout = QVBoxLayout(services_box)
+        services_layout.setContentsMargins(10, 12, 10, 10)
+        services_layout.setSpacing(6)
         self.service_labels: dict[str, QLabel] = {}
         self._service_titles = {
             "discord": "Discord",
@@ -134,101 +168,57 @@ class MainWindow(QMainWindow):
             "instagram": "Instagram",
         }
         services_row = QHBoxLayout()
-        services_row.setSpacing(8)
-        for key, title in self._service_titles.items():
+        services_row.setSpacing(6)
+        for key, title_text in self._service_titles.items():
             pill = QLabel()
             pill.setObjectName("servicePill")
-            pill.setFixedSize(32, 32)
+            pill.setFixedSize(46, 46)
             pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            pill.setAccessibleName(title)
-            pill.setToolTip(f"{title}: нет данных")
+            pill.setAccessibleName(title_text)
+            pill.setToolTip(f"{title_text}: нет данных")
             pill.setStyleSheet(
-                "background:#ffffff; border:1px solid #e2e8f0; border-radius:16px;"
+                "background:#f8fafc; border:3px solid #cbd5e1;"
+                "border-radius:23px;"
             )
-            pill.setPixmap(brand_icons.service_pixmap(key, 22))
+            pill.setPixmap(brand_icons.service_pixmap(key, 26))
             self.service_labels[key] = pill
             services_row.addWidget(pill)
-        services_row.addStretch(1)
-        self.menu_button = QPushButton("⋮")
-        self.menu_button.setObjectName("menuButton")
-        self.menu_button.setFixedSize(32, 32)
-        self.menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.menu_button.setToolTip("Меню: стратегии, настройки, логи")
-        self.menu_button.setStyleSheet(
-            "QPushButton#menuButton {"
-            "background:#f1f5f9; color:#475569; border:1px solid #e2e8f0;"
-            "border-radius:16px; font-size:18px; font-weight:700; padding:0;"
-            "}"
-            "QPushButton#menuButton:hover { background:#e2e8f0; }"
+        services_layout.addLayout(services_row)
+        side.addWidget(services_box)
+
+        programs_box = QGroupBox("Дополнительные программы")
+        programs_layout = QVBoxLayout(programs_box)
+        programs_layout.setContentsMargins(10, 12, 10, 10)
+        programs_layout.setSpacing(8)
+        self.bcu_status_label = QLabel("Проверка…")
+        self.bcu_status_label.setObjectName("footer")
+        self.bcu_status_label.setWordWrap(True)
+        programs_layout.addWidget(self.bcu_status_label)
+        self.bcu_button = QPushButton("Скачать BCU")
+        self.bcu_button.setObjectName("primary")
+        self.bcu_button.setToolTip(
+            "Bulk Crap Uninstaller — пакетное удаление программ"
         )
-        self.menu_button.clicked.connect(self._show_menu)
-        services_row.addWidget(self.menu_button)
-        root_layout.addLayout(services_row)
+        programs_layout.addWidget(self.bcu_button)
+        self.addon_more = QPushButton("+ Скоро: новые дополнения")
+        self.addon_more.setEnabled(False)
+        self.addon_more.setToolTip("Здесь будут появляться новые программы")
+        programs_layout.addWidget(self.addon_more)
+        side.addWidget(programs_box)
+        side.addStretch(1)
 
-        # --- кнопки
-        buttons = QHBoxLayout()
-        buttons.setSpacing(8)
-        self.bench_button = QPushButton("Найти лучшую стратегию")
-        self.bench_button.setObjectName("primary")
-        self.bench_button.setToolTip("Полный перебор всех general*.bat с выбором лучшей")
-        self.reconnect_button = QPushButton("Переподключить")
-        self.stop_button = QPushButton("Остановить обход")
-        self.cancel_button = QPushButton("Отменить перебор")
-        self.cancel_button.hide()
-        self.rescan_button = QPushButton("Обновить список")
-        for button in (
-            self.bench_button,
-            self.reconnect_button,
-            self.stop_button,
-            self.cancel_button,
-            self.rescan_button,
-        ):
-            buttons.addWidget(button)
-        buttons.addStretch(1)
-        root_layout.addLayout(buttons)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(8)
 
-        options_row = QHBoxLayout()
-        options_row.setSpacing(8)
-        option_title = QLabel("Force TCP")
-        option_title.setObjectName("optionTitle")
-        self.force_tcp_switch = ToggleSwitch()
-        self.force_tcp_switch.setToolTip(
-            "Блокирует QUIC (UDP 443) в браузерах через брандмауэр Windows, "
-            "чтобы YouTube шёл по TCP. Перезапустите браузер после включения. "
-            "Правила удаляются при выходе из приложения."
-        )
-        self.force_tcp_state = QLabel("OFF")
-        self.force_tcp_state.setObjectName("optionState")
-        options_row.addWidget(option_title)
-        options_row.addWidget(self.force_tcp_switch)
-        options_row.addWidget(self.force_tcp_state)
-        options_row.addStretch(1)
-        root_layout.addLayout(options_row)
-
-        option_hint = QLabel(
-            "Ускоряет YouTube при просадках: переходит с QUIC на TCP. "
-            "После включения необходимо перезагрузить браузер."
-        )
-        option_hint.setObjectName("footer")
-        option_hint.setWordWrap(True)
-        root_layout.addWidget(option_hint)
-
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(True)
-        self.progress.setFixedHeight(16)
-        self.progress.setRange(0, 1)
-        self.progress.setValue(0)
-        self.progress.hide()
-        root_layout.addWidget(self.progress)
-
-        # --- вкладки
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_strategies_tab(), "Стратегии")
         self.tabs.addTab(self._build_logs_tab(), "Логи")
         self.tabs.addTab(self._build_settings_tab(), "Настройки")
         self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(lambda _index: self._update_menu_state())
-        root_layout.addWidget(self.tabs, 1)
+        right_layout.addWidget(self.tabs, 1)
 
         footer_row = QHBoxLayout()
         footer_row.setSpacing(10)
@@ -246,10 +236,12 @@ class MainWindow(QMainWindow):
         self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update_button.clicked.connect(self.controller.update_all)
         self._style_update_button(False)
-        footer_row.addWidget(
-            self.update_button, 0, Qt.AlignmentFlag.AlignRight
-        )
-        root_layout.addLayout(footer_row)
+        footer_row.addWidget(self.update_button, 0, Qt.AlignmentFlag.AlignRight)
+        right_layout.addLayout(footer_row)
+
+        content.addWidget(sidebar)
+        content.addWidget(right, 1)
+        root_layout.addLayout(content, 1)
         self._refresh_bcu()
 
     def _build_strategies_tab(self) -> QWidget:
@@ -257,6 +249,61 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.bench_button = QPushButton("Найти лучшую стратегию")
+        self.bench_button.setObjectName("primary")
+        self.bench_button.setToolTip(
+            "Полный перебор всех general*.bat с выбором лучшей"
+        )
+        self.stop_button = QPushButton("Остановить обход")
+        self.cancel_button = QPushButton("Отменить перебор")
+        self.cancel_button.hide()
+        self.rescan_button = QPushButton("Обновить список")
+        for button in (
+            self.bench_button,
+            self.stop_button,
+            self.cancel_button,
+            self.rescan_button,
+        ):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        options_row = QHBoxLayout()
+        options_row.setSpacing(8)
+        option_title = QLabel("Force TCP")
+        option_title.setObjectName("optionTitle")
+        self.force_tcp_switch = ToggleSwitch()
+        self.force_tcp_switch.setToolTip(
+            "Блокирует QUIC (UDP 443) в браузерах через брандмауэр Windows, "
+            "чтобы YouTube шёл по TCP. Перезапустите браузер после включения. "
+            "Правила удаляются при выходе из приложения."
+        )
+        self.force_tcp_state = QLabel("OFF")
+        self.force_tcp_state.setObjectName("optionState")
+        options_row.addWidget(option_title)
+        options_row.addWidget(self.force_tcp_switch)
+        options_row.addWidget(self.force_tcp_state)
+        options_row.addStretch(1)
+        layout.addLayout(options_row)
+
+        option_hint = QLabel(
+            "Ускоряет YouTube при просадках: переходит с QUIC на TCP. "
+            "После включения необходимо перезагрузить браузер."
+        )
+        option_hint.setObjectName("footer")
+        option_hint.setWordWrap(True)
+        layout.addWidget(option_hint)
+
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(True)
+        self.progress.setFixedHeight(16)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.hide()
+        layout.addWidget(self.progress)
 
         find_row = QHBoxLayout()
         find_row.setSpacing(6)
@@ -287,11 +334,13 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self.apply_button = QPushButton("Применить выбранную стратегию")
         self.apply_button.setEnabled(False)
+        self.reconnect_button = QPushButton("Переподключить")
+        self.reconnect_button.setToolTip("Перезапустить текущую стратегию")
         hint = QLabel("Двойной клик по строке тоже применяет стратегию")
         hint.setObjectName("footer")
         row.addWidget(self.apply_button)
-        row.addWidget(hint)
-        row.addStretch(1)
+        row.addWidget(self.reconnect_button)
+        row.addWidget(hint, 1)
         layout.addLayout(row)
         return widget
 
@@ -506,27 +555,6 @@ class MainWindow(QMainWindow):
         )
         updates_layout.addWidget(self.auto_update_check)
         outer.addWidget(updates_box)
-
-        self.bcu_box = QGroupBox("Удаление программ (Bulk Crap Uninstaller)")
-        bcu_layout = QVBoxLayout(self.bcu_box)
-        bcu_layout.setSpacing(8)
-        bcu_note = QLabel(
-            "Дополнение для пакетного удаления программ. В Lite-версии "
-            "скачивается по кнопке, в Full уже лежит в tools\\BCUninstaller."
-        )
-        bcu_note.setObjectName("footer")
-        bcu_note.setWordWrap(True)
-        bcu_layout.addWidget(bcu_note)
-        bcu_row = QHBoxLayout()
-        self.bcu_status_label = QLabel("Проверка…")
-        self.bcu_status_label.setObjectName("footer")
-        self.bcu_status_label.setWordWrap(True)
-        bcu_row.addWidget(self.bcu_status_label, 1)
-        self.bcu_button = QPushButton("Скачать BCU")
-        self.bcu_button.setObjectName("primary")
-        bcu_row.addWidget(self.bcu_button)
-        bcu_layout.addLayout(bcu_row)
-        outer.addWidget(self.bcu_box)
 
         self.telegram_box = QGroupBox("Telegram")
         telegram_layout = QVBoxLayout(self.telegram_box)
@@ -849,12 +877,11 @@ class MainWindow(QMainWindow):
         if bcu.is_installed():
             self._bcu_action()
             return
-        self.tabs.setCurrentIndex(2)
-        self.settings_scroll.ensureWidgetVisible(self.bcu_box)
+        self.tabs.setCurrentIndex(0)
         QMessageBox.information(
             self,
             "Bulk Crap Uninstaller",
-            "Дополнение не установлено. Нажмите «Скачать BCU» в настройках.",
+            "Дополнение не установлено. Нажмите «Скачать BCU» на главной.",
         )
 
     def _on_zapret_version(self, version: str) -> None:
@@ -925,16 +952,16 @@ class MainWindow(QMainWindow):
         for key, label in self.service_labels.items():
             state = data.get(key)
             if state is None:
-                border, text = "#e2e8f0", "нет данных"
+                border, background, text = "#cbd5e1", "#f8fafc", "нет данных"
             elif state:
-                border, text = "#86efac", "доступен"
+                border, background, text = "#22c55e", "#f0fdf4", "доступен"
             else:
-                border, text = "#fca5a5", "недоступен"
+                border, background, text = "#94a3b8", "#f1f5f9", "недоступен"
             label.setStyleSheet(
-                "background:#ffffff; "
-                f"border:1px solid {border}; border-radius:16px;"
+                f"background:{background}; "
+                f"border:3px solid {border}; border-radius:23px;"
             )
-            label.setPixmap(brand_icons.service_pixmap(key, 22, state))
+            label.setPixmap(brand_icons.service_pixmap(key, 26, state))
             title = self._service_titles.get(key, key)
             label.setToolTip(f"{title}: {text}")
 
