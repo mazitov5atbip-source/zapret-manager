@@ -32,6 +32,8 @@ class Settings:
     auto_update: bool = False
     # Игровой сервер для проверки доступности: host:port (например, Minecraft).
     minecraft_server: str = ""
+    # Добавлять домены rutracker в список обхода zapret.
+    rutracker: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "Settings":

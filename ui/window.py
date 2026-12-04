@@ -286,6 +286,19 @@ class MainWindow(QMainWindow):
         options_row.addWidget(option_title)
         options_row.addWidget(self.force_tcp_switch)
         options_row.addWidget(self.force_tcp_state)
+        options_row.addSpacing(22)
+        rutracker_title = QLabel("Rutracker")
+        rutracker_title.setObjectName("optionTitle")
+        self.rutracker_switch = ToggleSwitch()
+        self.rutracker_switch.setToolTip(
+            "Добавляет rutracker.org и rutracker.net в список обхода zapret "
+            "и перезапускает текущую стратегию."
+        )
+        self.rutracker_state = QLabel("OFF")
+        self.rutracker_state.setObjectName("optionState")
+        options_row.addWidget(rutracker_title)
+        options_row.addWidget(self.rutracker_switch)
+        options_row.addWidget(self.rutracker_state)
         options_row.addStretch(1)
         layout.addLayout(options_row)
 
@@ -296,6 +309,14 @@ class MainWindow(QMainWindow):
         option_hint.setObjectName("footer")
         option_hint.setWordWrap(True)
         layout.addWidget(option_hint)
+
+        rutracker_hint = QLabel(
+            "Rutracker: добавляет rutracker.org и rutracker.net в список обхода. "
+            "После переключения текущая стратегия перезапускается."
+        )
+        rutracker_hint.setObjectName("footer")
+        rutracker_hint.setWordWrap(True)
+        layout.addWidget(rutracker_hint)
 
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
@@ -669,6 +690,8 @@ class MainWindow(QMainWindow):
         self.ipset_check.toggled.connect(self._apply_settings)
         self.force_tcp_switch.toggled.connect(self._update_force_tcp_state)
         self.force_tcp_switch.toggled.connect(self._apply_settings)
+        self.rutracker_switch.toggled.connect(self._update_rutracker_state)
+        self.rutracker_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._apply_settings)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
         self.minecraft_edit.editingFinished.connect(self._apply_settings)
@@ -702,6 +725,7 @@ class MainWindow(QMainWindow):
             self.extra_check,
             self.ipset_check,
             self.force_tcp_switch,
+            self.rutracker_switch,
             self.auto_update_check,
             self.minecraft_edit,
         )
@@ -721,6 +745,8 @@ class MainWindow(QMainWindow):
             self.ipset_check.setChecked(settings.ipset_mode)
             self.force_tcp_switch.setChecked(settings.force_tcp)
             self._update_force_tcp_state(settings.force_tcp)
+            self.rutracker_switch.setChecked(settings.rutracker)
+            self._update_rutracker_state(settings.rutracker)
             self.auto_update_check.setChecked(settings.auto_update)
             self.minecraft_edit.setText(settings.minecraft_server)
         finally:
@@ -735,6 +761,11 @@ class MainWindow(QMainWindow):
         color = "#15803d" if checked else "#64748b"
         self.force_tcp_state.setStyleSheet(f"color: {color};")
 
+    def _update_rutracker_state(self, checked: bool) -> None:
+        self.rutracker_state.setText("ON" if checked else "OFF")
+        color = "#15803d" if checked else "#64748b"
+        self.rutracker_state.setStyleSheet(f"color: {color};")
+
     def _apply_settings(self) -> None:
         self.controller.update_settings(
             quick_search=self.quick_check.isChecked(),
@@ -748,6 +779,7 @@ class MainWindow(QMainWindow):
             extra_services=self.extra_check.isChecked(),
             ipset_mode=self.ipset_check.isChecked(),
             force_tcp=self.force_tcp_switch.isChecked(),
+            rutracker=self.rutracker_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
             minecraft_server=self.minecraft_edit.text().strip(),
         )

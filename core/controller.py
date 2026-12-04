@@ -316,6 +316,14 @@ class Controller(QObject):
         self._log("INFO", "Настройки сохранены")
         if {"ipset_mode", "extra_services"} & set(changes):
             self._submit("lists", self._prepare_lists, dedupe=True)
+        if "rutracker" in changes and self.root is not None:
+            message = service_lists.set_rutracker(
+                self.root, self.config.settings.rutracker
+            )
+            if message:
+                self._log("INFO", message)
+            self._cancel.clear()
+            self._submit("switch", self._job_reconnect, dedupe=True)
         if "minecraft_server" in changes:
             self._submit("game-check", self._job_check_game_server, dedupe=True)
         if "force_tcp" in changes:
@@ -722,6 +730,9 @@ class Controller(QObject):
             if message:
                 self._log("INFO", message)
         message = service_lists.ensure_exclude_domains(self.root)
+        if message:
+            self._log("INFO", message)
+        message = service_lists.set_rutracker(self.root, settings.rutracker)
         if message:
             self._log("INFO", message)
         server = settings.minecraft_server.strip()

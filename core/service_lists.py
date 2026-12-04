@@ -14,6 +14,12 @@ from pathlib import Path
 
 SERVICE_MARKER = "# zapret-manager: Telegram, WhatsApp, Instagram"
 EXCLUDE_MARKER = "# zapret-manager: служебные домены Microsoft/Minecraft"
+RUTRACKER_START = "# zapret-manager: rutracker (start)"
+RUTRACKER_END = "# zapret-manager: rutracker (end)"
+RUTRACKER_DOMAINS: tuple[str, ...] = (
+    "rutracker.net",
+    "rutracker.org",
+)
 IPSET_PLACEHOLDER = "203.0.113.113/32"
 
 # Домены авторизации Microsoft/Minecraft: их нельзя трогать DPI-обходом,
@@ -108,6 +114,48 @@ def ensure_exclude_domains(
         )
     except OSError as exc:
         return f"Не удалось обновить list-exclude-user.txt: {exc}"
+
+
+def set_rutracker(root: Path, enabled: bool) -> str | None:
+    """Добавляет/убирает домены rutracker в list-general-user.txt."""
+    path = root / "lists" / "list-general-user.txt"
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
+        lines = text.splitlines()
+        has_block = RUTRACKER_START in lines and RUTRACKER_END in lines
+        if enabled and has_block:
+            return None
+        if not enabled and not has_block:
+            return None
+
+        cleaned: list[str] = []
+        in_block = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped == RUTRACKER_START:
+                in_block = True
+                continue
+            if stripped == RUTRACKER_END:
+                in_block = False
+                continue
+            if not in_block:
+                cleaned.append(line)
+
+        if enabled:
+            while cleaned and not cleaned[-1].strip():
+                cleaned.pop()
+            cleaned.append(RUTRACKER_START)
+            cleaned.extend(RUTRACKER_DOMAINS)
+            cleaned.append(RUTRACKER_END)
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new_text = "\n".join(cleaned).rstrip() + "\n"
+        path.write_text(new_text, encoding="utf-8", newline="\n")
+        if enabled:
+            return "Rutracker: домены добавлены в list-general-user.txt"
+        return "Rutracker: домены убраны из list-general-user.txt"
+    except OSError as exc:
+        return f"Rutracker: не удалось обновить list-general-user.txt: {exc}"
 
 
 def ipset_state(root: Path) -> str:
