@@ -52,6 +52,8 @@ from core.controller import (
 )
 from core.version import APP_NAME, APP_VERSION
 from . import brand_icons, icons
+from .details import StrategyDetailsDialog
+from .theme import apply_theme
 from .toggle import ToggleSwitch
 
 LOG_COLORS = {
@@ -71,62 +73,6 @@ class _NumericItem(QTableWidgetItem):
         if isinstance(other, _NumericItem):
             return self._value < other._value
         return super().__lt__(other)
-
-
-DARK_QSS = """
-QWidget { color: #e2e8f0; }
-QMainWindow, QDialog { background: #0f172a; }
-QFrame#sidebar { background: #111827; border-color: #1f2937; }
-QFrame#statusCard { background: #111827; border-color: #1f2937; }
-QGroupBox {
-    background: #111827;
-    border-color: #1f2937;
-    color: #cbd5e1;
-}
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
-    background: #0b1220;
-    color: #e2e8f0;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 4px 6px;
-}
-QTableWidget {
-    background: #0b1220;
-    alternate-background-color: #111827;
-    color: #e2e8f0;
-    gridline-color: #1f2937;
-}
-QHeaderView::section {
-    background: #111827;
-    color: #cbd5e1;
-    border: 1px solid #1f2937;
-    padding: 6px;
-}
-QPushButton {
-    background: #1e293b;
-    color: #e2e8f0;
-    border: 1px solid #334155;
-    border-radius: 6px;
-    padding: 5px 10px;
-}
-QPushButton:hover { background: #334155; }
-QMenu {
-    background: #111827;
-    color: #e2e8f0;
-    border: 1px solid #334155;
-}
-QMenu::item:selected { background: #1d4ed8; }
-QToolTip { background: #020617; color: #e2e8f0; }
-QLabel#statusTitle { color: #e2e8f0; }
-QLabel#statusDetail { color: #94a3b8; }
-QLabel#strategyName { color: #93c5fd; }
-QLabel#footer { color: #94a3b8; }
-QLabel#appTitle { color: #e2e8f0; }
-QLabel#caption { color: #94a3b8; }
-QLabel#optionTitle { color: #cbd5e1; }
-QLabel#optionState { color: #94a3b8; }
-QGroupBox::title { color: #cbd5e1; }
-"""
 
 
 class MainWindow(QMainWindow):
@@ -209,6 +155,7 @@ class MainWindow(QMainWindow):
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(330)
+        self.sidebar = sidebar
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(12, 12, 12, 12)
         side.setSpacing(12)
@@ -1002,7 +949,7 @@ class MainWindow(QMainWindow):
         if app is None:
             return
         value = str(theme or "light")
-        app.setStyleSheet(self._base_style + (DARK_QSS if value == "dark" else ""))
+        apply_theme(app, self._base_style, value)
 
     def _apply_settings(self) -> None:
         self.controller.update_settings(
@@ -1905,6 +1852,11 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(paths.logs_dir())))
 
     # ----------------------------------------------------------------- window
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        if hasattr(self, "sidebar"):
+            self.sidebar.setFixedWidth(280 if self.width() < 1080 else 330)
+
     def allow_close(self) -> None:
         self._allow_close = True
 
