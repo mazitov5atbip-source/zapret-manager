@@ -1198,11 +1198,12 @@ class MainWindow(QMainWindow):
             title += f"\n{executable.parent}"
             self.bcu_status_label.setText(title)
             self.bcu_button.setText("Открыть BCU")
-            self.bcu_update_button.show()
             tag = self.controller.bcu_update_tag
-            self.bcu_update_button.setText(
-                f"Обновить до {tag}" if tag else "Обновить"
-            )
+            if tag:
+                self.bcu_update_button.setText(f"Обновить до {tag}")
+                self.bcu_update_button.show()
+            else:
+                self.bcu_update_button.hide()
             self.bcu_remove_button.show()
         else:
             self.bcu_status_label.setText(

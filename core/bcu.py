@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import zipfile
@@ -135,7 +136,7 @@ def fetch_portable(timeout: float = 15.0) -> BcuRelease:
         for asset in release.get("assets") or []:
             name = str(asset.get("name") or "")
             lower = name.lower()
-            if "portable" in lower and lower.endswith(".zip"):
+            if "portable" in lower and lower.endswith((".zip", ".7z")):
                 return BcuRelease(
                     tag=str(release.get("tag_name") or ""),
                     asset_name=name,
@@ -180,7 +181,15 @@ def download(
     except Exception as exc:  # noqa: BLE001
         raise BcuError(f"Не удалось скачать BCU: {exc}") from exc
 
-    if not zipfile.is_zipfile(destination):
+    if destination.suffix.lower() == ".7z":
+        try:
+            with destination.open("rb") as handle:
+                magic = handle.read(6)
+        except OSError as exc:
+            raise BcuError(f"Не удалось прочитать архив BCU: {exc}") from exc
+        if magic != b"7z\xbc\xaf\x27\x1c":
+            raise BcuError("Скачанный файл BCU не является 7z")
+    elif not zipfile.is_zipfile(destination):
         raise BcuError("Скачанный файл BCU не является zip")
     digest = hashlib.sha256()
     with destination.open("rb") as handle:
@@ -194,6 +203,23 @@ def download(
         if actual != expected:
             raise BcuError("SHA-256 архива BCU не совпадает с GitHub")
     return destination
+
+
+def _seven_zip() -> Path | None:
+    from . import paths
+
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "7z" / "7z.exe")
+    candidates.append(paths.app_dir() / "assets" / "7z" / "7z.exe")
+    candidates.extend(
+        [
+            Path(r"C:\Program Files\7-Zip\7z.exe"),
+            Path(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        ]
+    )
+    return next((path for path in candidates if path.is_file()), None)
 
 
 def install(
@@ -216,9 +242,33 @@ def install(
         unpacked = temp_dir / "unpacked"
         unpacked.mkdir(parents=True, exist_ok=True)
         try:
-            with zipfile.ZipFile(archive) as zf:
-                zf.extractall(unpacked)
-        except (OSError, zipfile.BadZipFile) as exc:
+            if archive.suffix.lower() == ".7z":
+                seven = _seven_zip()
+                if seven is None:
+                    raise BcuError(
+                        "Для распаковки BCU нужен 7z.exe (assets\\7z)."
+                    )
+                completed = subprocess.run(
+                    [
+                        str(seven),
+                        "x",
+                        "-y",
+                        f"-o{unpacked}",
+                        str(archive),
+                    ],
+                    capture_output=True,
+                    timeout=300,
+                    creationflags=0x08000000,
+                )
+                if completed.returncode != 0:
+                    detail = completed.stderr.decode("utf-8", errors="replace")[:500]
+                    raise BcuError(f"7z не смог распаковать BCU: {detail}")
+            else:
+                with zipfile.ZipFile(archive) as zf:
+                    zf.extractall(unpacked)
+        except BcuError:
+            raise
+        except Exception as exc:  # noqa: BLE001
             raise BcuError(f"Не удалось распаковать BCU: {exc}") from exc
 
         executable = next(

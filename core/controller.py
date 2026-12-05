@@ -544,6 +544,14 @@ class Controller(QObject):
     def _job_install_bcu(self) -> None:
         if self._stop.is_set():
             return
+        if bcu.is_installed():
+            available, tag = bcu.update_available()
+            if not available:
+                self._log("INFO", "BCU уже последней версии")
+                self._notify("info", "Zapret Manager", "BCU уже последней версии")
+                self.bcu_update_tag = ""
+                self.bcu_update_available.emit(None)
+                return
         self._download_cancel.clear()
         self._log("INFO", "BCU: поиск портативной версии на GitHub…")
         try:

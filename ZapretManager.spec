@@ -9,12 +9,17 @@ ICON = ROOT / "assets" / "app.ico"
 VERSION_FILE = ROOT / "version_info.txt"
 
 yt_datas, yt_binaries, yt_hiddenimports = collect_all("yt_dlp")
+seven_zip_datas = [
+    ("assets/7z/7z.exe", "assets/7z"),
+    ("assets/7z/7z.dll", "assets/7z"),
+    ("assets/7z/License.txt", "assets/7z"),
+]
 
 a = Analysis(
     ["app.py"],
     pathex=[str(ROOT)],
     binaries=yt_binaries,
-    datas=yt_datas,
+    datas=yt_datas + seven_zip_datas,
     hiddenimports=yt_hiddenimports,
     hookspath=[],
     hooksconfig={},
