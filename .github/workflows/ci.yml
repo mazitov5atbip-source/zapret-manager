@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt pyinstaller
+
+      - name: Run tests
+        run: python -m pytest -q tests
+
+      - name: Build Lite
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipInstall
+
+      - name: Check version
+        run: |
+          $version = (Get-Item dist\ZapretManager.exe).VersionInfo.FileVersion
+          Write-Host "Built version: $version"
+          if ($version -ne "1.6.0.0") { throw "Unexpected version: $version" }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZapretManager-lite
+          path: dist/ZapretManager.exe
+
+      # SignPath: add signing here after the project is registered.
+      # - name: Upload unsigned artifact for SignPath
+      #   uses: actions/upload-artifact@v4
+      #   with:
+      #     name: unsigned-exe
+      #     path: dist/ZapretManager.exe
+      # - uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+      #     project-slug: zapret-manager
+      #     signing-policy-slug: release-signing
+      #     artifact-configuration-slug: exe
+      #     github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      #     wait-for-completion: true
+      #     output-artifact-directory: signed
