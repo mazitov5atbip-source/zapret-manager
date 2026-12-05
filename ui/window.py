@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+import csv
+import re
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QUrl
@@ -12,6 +14,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -19,6 +22,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -32,11 +36,13 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from core import bcu, paths, telegram, updater
+from core.applog import directory_size
 from core.controller import (
     STATUS_ACTIVE,
     STATUS_ERROR,
@@ -56,12 +62,81 @@ LOG_COLORS = {
 }
 
 
+class _NumericItem(QTableWidgetItem):
+    def __init__(self, text: str, value: float) -> None:
+        super().__init__(text)
+        self._value = value
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _NumericItem):
+            return self._value < other._value
+        return super().__lt__(other)
+
+
+DARK_QSS = """
+QWidget { color: #e2e8f0; }
+QMainWindow, QDialog { background: #0f172a; }
+QFrame#sidebar { background: #111827; border-color: #1f2937; }
+QFrame#statusCard { background: #111827; border-color: #1f2937; }
+QGroupBox {
+    background: #111827;
+    border-color: #1f2937;
+    color: #cbd5e1;
+}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {
+    background: #0b1220;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 6px;
+}
+QTableWidget {
+    background: #0b1220;
+    alternate-background-color: #111827;
+    color: #e2e8f0;
+    gridline-color: #1f2937;
+}
+QHeaderView::section {
+    background: #111827;
+    color: #cbd5e1;
+    border: 1px solid #1f2937;
+    padding: 6px;
+}
+QPushButton {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 5px 10px;
+}
+QPushButton:hover { background: #334155; }
+QMenu {
+    background: #111827;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+}
+QMenu::item:selected { background: #1d4ed8; }
+QToolTip { background: #020617; color: #e2e8f0; }
+QLabel#statusTitle { color: #e2e8f0; }
+QLabel#statusDetail { color: #94a3b8; }
+QLabel#strategyName { color: #93c5fd; }
+QLabel#footer { color: #94a3b8; }
+QLabel#appTitle { color: #e2e8f0; }
+QLabel#caption { color: #94a3b8; }
+QLabel#optionTitle { color: #cbd5e1; }
+QLabel#optionState { color: #94a3b8; }
+QGroupBox::title { color: #cbd5e1; }
+"""
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: Controller, tray_icon: QIcon) -> None:
         super().__init__()
         self.controller = controller
         self._allow_close = False
         self._tray_hint_shown = False
+        app = QApplication.instance()
+        self._base_style = app.styleSheet() if app is not None else ""
         self._log_lines: list[tuple[str, str]] = []
         self._zapret_update: str | None = None
         self._manager_update: str | None = None
@@ -96,6 +171,21 @@ class MainWindow(QMainWindow):
         header.addWidget(title)
         header.addWidget(subtitle)
         header.addStretch(1)
+        self.sites_button = QToolButton()
+        self.sites_button.setObjectName("sitesButton")
+        self.sites_button.setText("Мои адреса")
+        self.sites_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.sites_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.sites_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sites_button.setToolTip(
+            "Мои адреса: сервер и сайты, которым нужен обход zapret. "
+            "При добавлении ссылка приводится к домену и попадает в список "
+            "обхода zapret."
+        )
+        self.sites_menu = QMenu(self.sites_button)
+        self.sites_menu.setToolTipsVisible(True)
+        self.sites_button.setMenu(self.sites_menu)
+        header.addWidget(self.sites_button)
         self.menu_button = QPushButton("☰")
         self.menu_button.setObjectName("menuButton")
         self.menu_button.setFixedSize(40, 40)
@@ -200,6 +290,27 @@ class MainWindow(QMainWindow):
             "Bulk Crap Uninstaller — пакетное удаление программ"
         )
         programs_layout.addWidget(self.bcu_button)
+        bcu_actions = QHBoxLayout()
+        bcu_actions.setSpacing(6)
+        self.bcu_update_button = QPushButton("Обновить")
+        self.bcu_update_button.hide()
+        self.bcu_remove_button = QPushButton("Удалить")
+        self.bcu_remove_button.hide()
+        bcu_actions.addWidget(self.bcu_update_button)
+        bcu_actions.addWidget(self.bcu_remove_button)
+        bcu_actions.addStretch(1)
+        programs_layout.addLayout(bcu_actions)
+        self.bcu_progress = QProgressBar()
+        self.bcu_progress.setFixedHeight(14)
+        self.bcu_progress.setTextVisible(True)
+        self.bcu_progress.setRange(0, 100)
+        self.bcu_progress.hide()
+        programs_layout.addWidget(self.bcu_progress)
+        self.bcu_cancel_button = QPushButton("Отменить скачивание")
+        self.bcu_cancel_button.hide()
+        programs_layout.addWidget(self.bcu_cancel_button)
+        self.addon_catalog_button = QPushButton("Каталог дополнений…")
+        programs_layout.addWidget(self.addon_catalog_button)
         self.addon_more = QPushButton("+ Скоро: новые дополнения")
         self.addon_more.setEnabled(False)
         self.addon_more.setToolTip("Здесь будут появляться новые программы")
@@ -243,6 +354,7 @@ class MainWindow(QMainWindow):
         content.addWidget(right, 1)
         root_layout.addLayout(content, 1)
         self._refresh_bcu()
+        self._refresh_sites_menu()
 
     def _build_strategies_tab(self) -> QWidget:
         widget = QWidget()
@@ -261,11 +373,13 @@ class MainWindow(QMainWindow):
         self.cancel_button = QPushButton("Отменить перебор")
         self.cancel_button.hide()
         self.rescan_button = QPushButton("Обновить список")
+        self.export_csv_button = QPushButton("Экспорт CSV")
         for button in (
             self.bench_button,
             self.stop_button,
             self.cancel_button,
             self.rescan_button,
+            self.export_csv_button,
         ):
             buttons.addWidget(button)
         buttons.addStretch(1)
@@ -350,6 +464,10 @@ class MainWindow(QMainWindow):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setColumnWidth(0, 320)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.setSortingEnabled(False)
+        self._sort_column: int | None = None
+        self._sort_order = Qt.SortOrder.AscendingOrder
+        header.sectionClicked.connect(self._on_header_clicked)
         layout.addWidget(self.table, 1)
 
         row = QHBoxLayout()
@@ -389,6 +507,50 @@ class MainWindow(QMainWindow):
         top.addStretch(1)
         layout.addLayout(top)
 
+        file_row = QHBoxLayout()
+        file_row.setSpacing(6)
+        file_row.addWidget(QLabel("Запись:"))
+        self.log_record_level = QComboBox()
+        self.log_record_level.addItems(["DEBUG", "INFO", "WARN", "ERROR"])
+        self.log_record_level.setToolTip("Минимальный уровень, который пишется в файл")
+        file_row.addWidget(self.log_record_level)
+        file_row.addWidget(QLabel("Хранить:"))
+        self.log_keep_spin = QSpinBox()
+        self.log_keep_spin.setRange(1, 365)
+        self.log_keep_spin.setSuffix(" дн.")
+        file_row.addWidget(self.log_keep_spin)
+        file_row.addWidget(QLabel("Файл:"))
+        self.log_max_spin = QSpinBox()
+        self.log_max_spin.setRange(1, 100)
+        self.log_max_spin.setSuffix(" МБ")
+        file_row.addWidget(self.log_max_spin)
+        file_row.addWidget(QLabel("Всего:"))
+        self.log_total_spin = QSpinBox()
+        self.log_total_spin.setRange(50, 2000)
+        self.log_total_spin.setSuffix(" МБ")
+        file_row.addWidget(self.log_total_spin)
+        self.log_archive_check = QCheckBox("Архив старых")
+        file_row.addWidget(self.log_archive_check)
+        file_row.addStretch(1)
+        layout.addLayout(file_row)
+
+        group_row = QHBoxLayout()
+        group_row.setSpacing(6)
+        self.log_usage = QLabel("")
+        self.log_usage.setObjectName("footer")
+        group_row.addWidget(self.log_usage, 1)
+        self.log_load_button = QPushButton("Загрузить сегодня")
+        self.log_diag_button = QPushButton("Диагностика…")
+        group_row.addWidget(self.log_load_button)
+        group_row.addWidget(self.log_diag_button)
+        group_row.addWidget(QLabel("Фильтр:"))
+        self.log_group = QComboBox()
+        self.log_group.addItems(
+            ["Все", "winws", "Telegram", "YouTube", "Discord", "Обновления", "Ошибки"]
+        )
+        group_row.addWidget(self.log_group)
+        layout.addLayout(group_row)
+
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(5000)
@@ -403,6 +565,15 @@ class MainWindow(QMainWindow):
         clear_button.clicked.connect(self._clear_logs)
         self.log_level.currentIndexChanged.connect(self._render_logs)
         self.log_search.textChanged.connect(self._render_logs)
+        self.log_group.currentIndexChanged.connect(self._render_logs)
+        self.log_load_button.clicked.connect(self._load_today_log)
+        self.log_diag_button.clicked.connect(self._collect_diagnostics)
+        self.log_record_level.currentIndexChanged.connect(self._apply_log_settings)
+        self.log_keep_spin.valueChanged.connect(self._apply_log_settings)
+        self.log_max_spin.valueChanged.connect(self._apply_log_settings)
+        self.log_total_spin.valueChanged.connect(self._apply_log_settings)
+        self.log_archive_check.toggled.connect(self._apply_log_settings)
+        self._load_log_settings()
         return widget
 
     def _build_settings_tab(self) -> QWidget:
@@ -454,15 +625,27 @@ class MainWindow(QMainWindow):
             "Нужен сервисам, которые соединяются по IP, а не по домену. "
             "Выключите, если какой-то сайт начал открываться хуже."
         )
-        self.minecraft_edit = QLineEdit()
-        self.minecraft_edit.setPlaceholderText(
-            "host:port, например gtnh-tst.jdi.su:25565"
+        self.youtube_ws_combo = QComboBox()
+        for label, value in (
+            ("Авто (по zapret)", "auto"),
+            ("Выключен", "disabled"),
+            ("ws-fake", "ws-fake"),
+            ("ws-disorder", "ws-disorder"),
+            ("ws-disorder2", "ws-disorder2"),
+        ):
+            self.youtube_ws_combo.addItem(label, value)
+        self.youtube_ws_combo.setToolTip(
+            "Режим YouTube WS из service.bat. Меняет utils\\youtube_ws.enabled "
+            "и перезапускает стратегию."
         )
-        self.minecraft_edit.setToolTip(
-            "Необязательно. TCP-проверка игрового сервера при старте и в watchdog; "
-            "хост добавляется в исключения zapret."
+        self.notify_errors_check = QCheckBox("Уведомлять только об ошибках")
+        self.notify_fullscreen_check = QCheckBox(
+            "Не беспокоить в полноэкранном режиме"
         )
-
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Светлая", "light")
+        self.theme_combo.addItem("Тёмная", "dark")
+        self.theme_combo.addItem("Системная", "system")
         form.addRow(self.quick_check)
         form.addRow(self.watchdog_check)
         form.addRow("Интервал проверки", self.interval_spin)
@@ -474,7 +657,10 @@ class MainWindow(QMainWindow):
         form.addRow(self.autostart_check)
         form.addRow(self.extra_check)
         form.addRow(self.ipset_check)
-        form.addRow("Игровой сервер", self.minecraft_edit)
+        form.addRow("YouTube WS", self.youtube_ws_combo)
+        form.addRow(self.notify_errors_check)
+        form.addRow(self.notify_fullscreen_check)
+        form.addRow("Тема", self.theme_combo)
         outer.addWidget(search_box)
 
         path_box = QGroupBox("Папка zapret-discord-youtube")
@@ -649,6 +835,17 @@ class MainWindow(QMainWindow):
         )
         self.telegram_open_button.clicked.connect(self._open_telegram_proxy)
 
+        apply_row = QHBoxLayout()
+        self.settings_dirty_label = QLabel("")
+        self.settings_dirty_label.setObjectName("footer")
+        self.settings_apply_button = QPushButton("Применить настройки")
+        self.settings_apply_button.setObjectName("primary")
+        self.settings_reset_button = QPushButton("Отменить изменения")
+        apply_row.addWidget(self.settings_dirty_label, 1)
+        apply_row.addWidget(self.settings_reset_button)
+        apply_row.addWidget(self.settings_apply_button)
+        outer.addLayout(apply_row)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -664,6 +861,7 @@ class MainWindow(QMainWindow):
         self.stop_button.clicked.connect(self.controller.stop_bypass)
         self.cancel_button.clicked.connect(self.controller.cancel_benchmark)
         self.rescan_button.clicked.connect(self.controller.rescan)
+        self.export_csv_button.clicked.connect(self._export_csv)
         self.apply_button.clicked.connect(self._apply_selected)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.itemDoubleClicked.connect(lambda _item: self._apply_selected())
@@ -678,27 +876,45 @@ class MainWindow(QMainWindow):
         self.controller.progress.connect(self._on_progress)
         self.controller.autostart_changed.connect(self._on_autostart_state)
 
-        self.quick_check.toggled.connect(self._apply_settings)
-        self.watchdog_check.toggled.connect(self._apply_settings)
-        self.interval_spin.valueChanged.connect(self._apply_settings)
-        self.fail_spin.valueChanged.connect(self._apply_settings)
-        self.timeout_spin.valueChanged.connect(self._apply_settings)
-        self.wait_spin.valueChanged.connect(self._apply_settings)
-        self.rate_spin.valueChanged.connect(self._apply_settings)
-        self.minimized_check.toggled.connect(self._apply_settings)
-        self.extra_check.toggled.connect(self._apply_settings)
-        self.ipset_check.toggled.connect(self._apply_settings)
+        self.quick_check.toggled.connect(self._mark_settings_dirty)
+        self.watchdog_check.toggled.connect(self._mark_settings_dirty)
+        self.interval_spin.valueChanged.connect(self._mark_settings_dirty)
+        self.fail_spin.valueChanged.connect(self._mark_settings_dirty)
+        self.timeout_spin.valueChanged.connect(self._mark_settings_dirty)
+        self.wait_spin.valueChanged.connect(self._mark_settings_dirty)
+        self.rate_spin.valueChanged.connect(self._mark_settings_dirty)
+        self.minimized_check.toggled.connect(self._mark_settings_dirty)
+        self.extra_check.toggled.connect(self._mark_settings_dirty)
+        self.ipset_check.toggled.connect(self._mark_settings_dirty)
         self.force_tcp_switch.toggled.connect(self._update_force_tcp_state)
         self.force_tcp_switch.toggled.connect(self._apply_settings)
         self.rutracker_switch.toggled.connect(self._update_rutracker_state)
         self.rutracker_switch.toggled.connect(self._apply_settings)
-        self.auto_update_check.toggled.connect(self._apply_settings)
+        self.auto_update_check.toggled.connect(self._mark_settings_dirty)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
-        self.minecraft_edit.editingFinished.connect(self._apply_settings)
+        self.youtube_ws_combo.currentIndexChanged.connect(self._mark_settings_dirty)
+        self.notify_errors_check.toggled.connect(self._mark_settings_dirty)
+        self.notify_fullscreen_check.toggled.connect(self._mark_settings_dirty)
+        self.theme_combo.currentIndexChanged.connect(self._mark_settings_dirty)
+        self.settings_apply_button.clicked.connect(self._apply_settings)
+        self.settings_reset_button.clicked.connect(self._load_settings)
         self.bcu_button.clicked.connect(self._bcu_action)
+        self.bcu_update_button.clicked.connect(self.controller.update_bcu)
+        self.bcu_remove_button.clicked.connect(self._remove_bcu)
+        self.bcu_cancel_button.clicked.connect(self.controller.cancel_download)
+        self.addon_catalog_button.clicked.connect(self._show_addon_catalog)
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
+        self.controller.bcu_update_available.connect(self._on_bcu_update)
+        self.controller.download_progress.connect(self._on_download_progress)
+        self.controller.custom_sites_changed.connect(
+            lambda _sites: self._refresh_sites_menu()
+        )
+        self.controller.site_status_changed.connect(
+            lambda _status: self._refresh_sites_menu()
+        )
+        self.controller.game_server_status.connect(self._on_game_server_status)
         self.controller.zapret_version_changed.connect(self._on_zapret_version)
         self.controller.telegram_status.connect(self._on_telegram_status)
         self.controller.services_changed.connect(self._update_services)
@@ -727,7 +943,10 @@ class MainWindow(QMainWindow):
             self.force_tcp_switch,
             self.rutracker_switch,
             self.auto_update_check,
-            self.minecraft_edit,
+            self.youtube_ws_combo,
+            self.notify_errors_check,
+            self.notify_fullscreen_check,
+            self.theme_combo,
         )
         for widget in widgets:
             widget.blockSignals(True)
@@ -748,13 +967,21 @@ class MainWindow(QMainWindow):
             self.rutracker_switch.setChecked(settings.rutracker)
             self._update_rutracker_state(settings.rutracker)
             self.auto_update_check.setChecked(settings.auto_update)
-            self.minecraft_edit.setText(settings.minecraft_server)
+            index = self.youtube_ws_combo.findData(settings.youtube_ws)
+            if index >= 0:
+                self.youtube_ws_combo.setCurrentIndex(index)
+            self.notify_errors_check.setChecked(settings.notify_errors_only)
+            self.notify_fullscreen_check.setChecked(settings.notify_fullscreen)
+            index = self.theme_combo.findData(settings.theme)
+            if index >= 0:
+                self.theme_combo.setCurrentIndex(index)
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
         self.config_label.setText(
             f"config.json: {self.controller.config.path}\nЛоги: {paths.logs_dir()}"
         )
+        self._apply_theme(settings.theme)
 
     def _update_force_tcp_state(self, checked: bool) -> None:
         self.force_tcp_state.setText("ON" if checked else "OFF")
@@ -765,6 +992,17 @@ class MainWindow(QMainWindow):
         self.rutracker_state.setText("ON" if checked else "OFF")
         color = "#15803d" if checked else "#64748b"
         self.rutracker_state.setStyleSheet(f"color: {color};")
+
+    def _mark_settings_dirty(self, *_args) -> None:
+        if hasattr(self, "settings_dirty_label"):
+            self.settings_dirty_label.setText("Есть несохранённые изменения")
+
+    def _apply_theme(self, theme: object) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        value = str(theme or "light")
+        app.setStyleSheet(self._base_style + (DARK_QSS if value == "dark" else ""))
 
     def _apply_settings(self) -> None:
         self.controller.update_settings(
@@ -781,9 +1019,15 @@ class MainWindow(QMainWindow):
             force_tcp=self.force_tcp_switch.isChecked(),
             rutracker=self.rutracker_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
-            minecraft_server=self.minecraft_edit.text().strip(),
+            youtube_ws=self.youtube_ws_combo.currentData(),
+            notify_errors_only=self.notify_errors_check.isChecked(),
+            notify_fullscreen=self.notify_fullscreen_check.isChecked(),
+            theme=self.theme_combo.currentData(),
         )
         self._load_settings()
+        self._apply_theme(self.theme_combo.currentData())
+        if hasattr(self, "settings_dirty_label"):
+            self.settings_dirty_label.setText("")
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         ok, message = self.controller.set_autostart(checked)
@@ -874,6 +1118,129 @@ class MainWindow(QMainWindow):
         if current:
             self.menu_button.setToolTip(f"Меню (открыто: {current})")
 
+    def _refresh_sites_menu(self) -> None:
+        if not hasattr(self, "sites_menu"):
+            return
+        self.sites_menu.clear()
+        server = self.controller.config.settings.minecraft_server.strip()
+        if server:
+            state = getattr(self, "_game_server_state", None)
+            label = f"Сервер: {server}"
+            if isinstance(state, dict) and state.get("address") == server:
+                if state.get("ok"):
+                    label += f" — доступен ({float(state.get('ms') or 0):.0f} мс)"
+                else:
+                    label += " — недоступен"
+        else:
+            label = "Указать сервер Minecraft…"
+        server_action = self.sites_menu.addAction(label)
+        server_action.setToolTip(
+            "TCP-проверка игрового сервера. Нажмите, чтобы изменить адрес."
+        )
+        server_action.triggered.connect(self._edit_minecraft_server)
+        self.sites_menu.addSeparator()
+
+        sites = list(self.controller.config.settings.custom_sites)
+        excluded = list(self.controller.config.settings.excluded_sites)
+        status = self.controller.site_status
+        all_sites = [(site, "обход") for site in sites] + [
+            (site, "исключён") for site in excluded
+        ]
+        for site, mode_label in all_sites:
+            extra = ""
+            state = status.get(site)
+            if isinstance(state, dict):
+                if state.get("ok"):
+                    extra = f" — доступен ({float(state.get('ms') or 0):.0f} мс)"
+                else:
+                    extra = " — недоступен"
+            action = self.sites_menu.addAction(f"{site} ({mode_label}){extra}")
+            action.setEnabled(False)
+            action.setToolTip("Добавлен в «Мои адреса»")
+        if all_sites:
+            self.sites_menu.addSeparator()
+            check_action = self.sites_menu.addAction("Проверить сайты")
+            check_action.triggered.connect(self.controller.check_sites)
+            remove_menu = self.sites_menu.addMenu("Удалить сайт…")
+            for site, mode_label in all_sites:
+                action = remove_menu.addAction(f"{site} ({mode_label})")
+                action.triggered.connect(
+                    lambda _checked=False, value=site, mode=(
+                        "exclude" if mode_label == "исключён" else "bypass"
+                    ): self._remove_site(value, mode)
+                )
+            self.sites_menu.addSeparator()
+        add_action = self.sites_menu.addAction("Добавить сайт…")
+        add_action.setToolTip("Ссылка или домен; попадёт в список обхода zapret")
+        add_action.triggered.connect(self._add_site)
+        count = len(sites) + len(excluded)
+        self.sites_button.setText(
+            f"Мои адреса ({count})" if count else "Мои адреса"
+        )
+
+    def _edit_minecraft_server(self) -> None:
+        current = self.controller.config.settings.minecraft_server
+        text, accepted = QInputDialog.getText(
+            self,
+            "Сервер Minecraft",
+            "Адрес host:port (пусто — отключить проверку):",
+            text=current,
+        )
+        if not accepted:
+            return
+        ok, result = self.controller.set_minecraft_server(text)
+        if not ok:
+            QMessageBox.warning(self, "Сервер Minecraft", result)
+            return
+        self._game_server_state = None
+        self._refresh_sites_menu()
+
+    def _on_game_server_status(self, data: object) -> None:
+        self._game_server_state = data if isinstance(data, dict) else None
+        self._refresh_sites_menu()
+
+    def _add_site(self) -> None:
+        text, accepted = QInputDialog.getText(
+            self,
+            "Добавить сайт",
+            "Ссылка или домен. Домен попадёт в список обхода zapret:",
+        )
+        if not accepted or not text.strip():
+            return
+        answer = QMessageBox.question(
+            self,
+            "Режим сайта",
+            "Добавить сайт в обход zapret?\n\n"
+            "Да — обход (если сайт блокируется).\n"
+            "Нет — исключить из обхода (если zapret ломает сайт).",
+            QMessageBox.StandardButton.Yes
+            | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.Cancel:
+            return
+        mode = "bypass" if answer == QMessageBox.StandardButton.Yes else "exclude"
+        added, result = self.controller.add_custom_site(text, mode)
+        if added:
+            label = "обход" if mode == "bypass" else "исключение"
+            QMessageBox.information(
+                self,
+                "Сайт добавлен",
+                f"Добавлено: {result}\nРежим: {label}. "
+                "Стратегия перезапущена.",
+            )
+            self.controller.check_sites()
+        else:
+            QMessageBox.information(self, "Сайт не добавлен", result)
+        self._refresh_sites_menu()
+
+    def _remove_site(self, site: str, mode: str = "bypass") -> None:
+        removed, result = self.controller.remove_custom_site(site, mode)
+        if not removed:
+            QMessageBox.warning(self, "Удаление сайта", result)
+        self._refresh_sites_menu()
+
     def _refresh_bcu(self) -> None:
         executable = bcu.find_executable()
         if executable is not None:
@@ -884,15 +1251,67 @@ class MainWindow(QMainWindow):
             title += f"\n{executable.parent}"
             self.bcu_status_label.setText(title)
             self.bcu_button.setText("Открыть BCU")
+            self.bcu_update_button.show()
+            tag = self.controller.bcu_update_tag
+            self.bcu_update_button.setText(
+                f"Обновить до {tag}" if tag else "Обновить"
+            )
+            self.bcu_remove_button.show()
         else:
             self.bcu_status_label.setText(
                 "Не установлен. Портативная версия ~80 МБ, без .NET и установки."
             )
             self.bcu_button.setText("Скачать BCU")
+            self.bcu_update_button.hide()
+            self.bcu_remove_button.hide()
         self.bcu_button.setEnabled(True)
 
     def _on_bcu_changed(self, _installed: bool) -> None:
         self._refresh_bcu()
+
+    def _on_bcu_update(self, tag: object) -> None:
+        self.controller.bcu_update_tag = str(tag or "")
+        self._refresh_bcu()
+
+    def _on_download_progress(self, data: object) -> None:
+        if not isinstance(data, dict):
+            return
+        if data.get("kind") != "bcu":
+            return
+        if data.get("done"):
+            self.bcu_progress.hide()
+            self.bcu_cancel_button.hide()
+            self.bcu_button.setEnabled(True)
+            return
+        total = int(data.get("total") or 0)
+        received = int(data.get("received") or 0)
+        if total > 0:
+            self.bcu_progress.setRange(0, 100)
+            self.bcu_progress.setValue(min(100, int(received * 100 / total)))
+        else:
+            self.bcu_progress.setRange(0, 0)
+        self.bcu_progress.show()
+        self.bcu_cancel_button.show()
+
+    def _remove_bcu(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Удалить BCU",
+            "Удалить Bulk Crap Uninstaller и его настройки?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.controller.remove_bcu()
+
+    def _show_addon_catalog(self) -> None:
+        lines = [
+            "Bulk Crap Uninstaller — пакетное удаление программ",
+            "  статус: " + ("установлен" if bcu.is_installed() else "не установлен"),
+            "",
+            "В следующих версиях здесь появятся другие дополнения.",
+        ]
+        QMessageBox.information(self, "Каталог дополнений", "\n".join(lines))
 
     def _bcu_action(self) -> None:
         if bcu.is_installed():
@@ -922,22 +1341,39 @@ class MainWindow(QMainWindow):
         )
 
     def _restore_zapret(self) -> None:
-        backups = updater.list_backups(paths.data_dir() / "backup")
+        backups = self.controller.list_backups()
         if not backups:
             QMessageBox.information(
                 self, "Откат zapret", "Резервных копий пока нет."
             )
             return
+        from datetime import datetime
+
+        labels = [
+            f"{path.name}  ({datetime.fromtimestamp(path.stat().st_mtime):%d.%m %H:%M})"
+            for path in backups
+        ]
+        selected, accepted = QInputDialog.getItem(
+            self,
+            "Резервные копии zapret",
+            "Выберите копию:",
+            labels,
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        chosen = backups[labels.index(selected)]
         answer = QMessageBox.question(
             self,
             "Откат zapret",
-            f"Восстановить резервную копию «{backups[0].name}»?\n"
+            f"Восстановить резервную копию «{chosen.name}»?\n"
             "Текущие файлы zapret будут заменены.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self.controller.restore_backup()
+            self.controller.restore_backup_path(chosen)
 
     def _save_telegram_proxy(self) -> None:
         value = self.telegram_proxy_edit.text().strip()
@@ -1058,8 +1494,99 @@ class MainWindow(QMainWindow):
         selected = self.log_level.currentText() if hasattr(self, "log_level") else "Все"
         if selected != "Все" and level != selected:
             return False
+        group = self.log_group.currentText() if hasattr(self, "log_group") else "Все"
+        lowered = line.casefold()
+        if group == "Ошибки":
+            if level not in ("WARN", "ERROR"):
+                return False
+        elif group != "Все":
+            needles = {
+                "winws": ("winws",),
+                "Telegram": ("telegram",),
+                "YouTube": ("youtube", "ytimg", "googlevideo"),
+                "Discord": ("discord",),
+                "Обновления": ("обнов", "update", "загруз", "релиз"),
+            }.get(group, ())
+            if not any(needle in lowered for needle in needles):
+                return False
         query = self.log_search.text().strip().casefold() if hasattr(self, "log_search") else ""
-        return not query or query in line.casefold()
+        return not query or query in lowered
+
+    def _load_log_settings(self) -> None:
+        settings = self.controller.config.settings
+        widgets = (
+            self.log_record_level,
+            self.log_keep_spin,
+            self.log_max_spin,
+            self.log_total_spin,
+            self.log_archive_check,
+        )
+        for widget in widgets:
+            widget.blockSignals(True)
+        try:
+            self.log_record_level.setCurrentText(settings.log_level)
+            self.log_keep_spin.setValue(settings.log_keep_days)
+            self.log_max_spin.setValue(settings.log_max_mb)
+            self.log_total_spin.setValue(settings.log_total_mb)
+            self.log_archive_check.setChecked(settings.log_archive)
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+        self._update_log_usage()
+
+    def _update_log_usage(self) -> None:
+        if not hasattr(self, "log_usage"):
+            return
+        size, count = directory_size(paths.logs_dir())
+        self.log_usage.setText(
+            f"Занято: {size / (1024 * 1024):.1f} МБ · файлов: {count}"
+        )
+
+    def _apply_log_settings(self, *_args) -> None:
+        if not hasattr(self, "log_keep_spin"):
+            return
+        self.controller.update_settings(
+            log_level=self.log_record_level.currentText(),
+            log_keep_days=self.log_keep_spin.value(),
+            log_max_mb=self.log_max_spin.value(),
+            log_total_mb=self.log_total_spin.value(),
+            log_archive=self.log_archive_check.isChecked(),
+        )
+        self._update_log_usage()
+
+    def _load_today_log(self) -> None:
+        from datetime import datetime
+
+        path = paths.logs_dir() / f"app-{datetime.now():%Y-%m-%d}.log"
+        if not path.is_file():
+            QMessageBox.information(self, "Логи", "Файл за сегодня ещё не создан.")
+            return
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            QMessageBox.warning(self, "Логи", str(exc))
+            return
+        parsed: list[tuple[str, str]] = []
+        for line in lines:
+            match = re.match(r"^\[([0-9:]+)\]\s+([A-Z]+)\s+(.*)$", line)
+            if match:
+                parsed.append((match.group(2), f"[{match.group(1)}] {match.group(2)}  {match.group(3)}"))
+            elif line.strip():
+                parsed.append(("INFO", line))
+        self._log_lines = parsed[-5000:]
+        self._render_logs()
+        self.controller.log_message("INFO", f"Загружен лог: {path.name}")
+
+    def _collect_diagnostics(self) -> None:
+        from datetime import datetime
+
+        default = f"ZapretManager-diag-{datetime.now():%Y%m%d-%H%M}.zip"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Собрать диагностику", default, "ZIP (*.zip)"
+        )
+        if not path:
+            return
+        self.controller.export_diagnostics(Path(path))
 
     def _render_logs(self, *_args) -> None:
         if not hasattr(self, "log_view"):
@@ -1097,9 +1624,17 @@ class MainWindow(QMainWindow):
     def _refresh_table(self) -> None:
         rows = self.controller.ratings_view()
         current = self.controller.current_name
+        self.table.setSortingEnabled(False)
         self.table.setRowCount(len(rows))
         for index, row in enumerate(rows):
-            if row.ok:
+            strategy = next(
+                (item for item in self.controller.strategies if item.key == row.key),
+                None,
+            )
+            invalid = strategy is not None and not strategy.valid
+            if invalid:
+                status_text = "Невалидна"
+            elif row.ok:
                 status_text = "Рабочая"
             elif row.tested_at:
                 status_text = "Сбой"
@@ -1115,14 +1650,27 @@ class MainWindow(QMainWindow):
                 row.tested_at.replace("T", " ")[:16] if row.tested_at else "—",
             ]
             for column, text in enumerate(values):
-                item = QTableWidgetItem(text)
+                if column == 2:
+                    item = _NumericItem(text, float(row.success_rate or 0.0))
+                elif column == 3:
+                    item = _NumericItem(text, float(row.avg_ms or 10**9))
+                elif column == 4:
+                    item = _NumericItem(text, float(row.score or 0.0))
+                else:
+                    item = QTableWidgetItem(text)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, row.key)
-                    if row.error:
+                    if invalid and strategy is not None:
+                        item.setToolTip(
+                            "Невалидна: " + "; ".join(strategy.validation_errors)
+                        )
+                    elif row.error:
                         item.setToolTip(row.error)
                 if column in (2, 3, 4, 5):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if row.name == current:
+                if invalid:
+                    item.setForeground(QColor("#b91c1c"))
+                elif row.name == current:
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
@@ -1132,6 +1680,11 @@ class MainWindow(QMainWindow):
                 elif row.tested_at:
                     item.setForeground(QColor("#b91c1c"))
                 self.table.setItem(index, column, item)
+        if self._sort_column is not None:
+            self.table.setSortingEnabled(True)
+            self.table.sortItems(self._sort_column, self._sort_order)
+        else:
+            self.table.setSortingEnabled(False)
         self._filter_table()
 
     def _filter_table(self) -> None:
@@ -1156,12 +1709,17 @@ class MainWindow(QMainWindow):
         error = name_item.toolTip()
         menu = QMenu(self)
         apply_action = menu.addAction("Применить стратегию")
+        details_action = menu.addAction("Детали…")
         error_action = menu.addAction("Показать ошибку")
         error_action.setEnabled(bool(error))
         copy_action = menu.addAction("Скопировать имя")
         chosen = menu.exec(self.table.viewport().mapToGlobal(position))
         if chosen == apply_action:
             self._apply_selected()
+        elif chosen == details_action:
+            key = name_item.data(Qt.ItemDataRole.UserRole)
+            if key:
+                self._show_details(str(key))
         elif chosen == error_action:
             QMessageBox.information(self, "Ошибка стратегии", error or "Ошибок нет")
         elif chosen == copy_action:
@@ -1169,6 +1727,133 @@ class MainWindow(QMainWindow):
 
     def _selection_changed(self) -> None:
         self.apply_button.setEnabled(bool(self.table.selectedItems()))
+
+    def _on_header_clicked(self, column: int) -> None:
+        header = self.table.horizontalHeader()
+        if not self.table.isSortingEnabled():
+            self._sort_column = column
+            self._sort_order = Qt.SortOrder.AscendingOrder
+            self.table.setSortingEnabled(True)
+            self.table.sortItems(column, self._sort_order)
+        else:
+            self._sort_column = column
+            self._sort_order = header.sortIndicatorOrder()
+
+    def _export_csv(self) -> None:
+        from datetime import datetime
+
+        default = f"zapret-strategies-{datetime.now():%Y%m%d-%H%M}.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Экспорт стратегий", default, "CSV (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle, delimiter=";")
+                writer.writerow(
+                    ["Стратегия", "Статус", "Успех", "Задержка", "Оценка", "Проверена", "Ошибка"]
+                )
+                for row in self.controller.ratings_view():
+                    if row.ok:
+                        status = "Рабочая"
+                    elif row.tested_at:
+                        status = "Сбой"
+                    else:
+                        status = "Не проверена"
+                    writer.writerow(
+                        [
+                            row.name,
+                            status,
+                            f"{row.success_rate:.2f}" if row.success_rate is not None else "",
+                            row.avg_ms or "",
+                            row.score or "",
+                            row.tested_at or "",
+                            row.error or "",
+                        ]
+                    )
+        except OSError as exc:
+            QMessageBox.warning(self, "Экспорт CSV", str(exc))
+            return
+        self.controller.log_message("INFO", f"Стратегии экспортированы: {path}")
+
+    def _strategy_log_path(self, key: str) -> Path | None:
+        strategy = self.controller._strategy_by_key(key)
+        if strategy is None:
+            return None
+        current = self.controller.winws.last_log_path
+        if current and current.is_file() and strategy.name.replace(" ", "_")[:40] in current.name:
+            return current
+        safe = "".join(
+            ch if ch.isalnum() or ch in "-_" else "_" for ch in strategy.name
+        )[:40]
+        try:
+            files = sorted(
+                paths.logs_dir().glob(f"winws-*-{safe}*.log"),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return None
+        return files[0] if files else None
+
+    def _show_details(self, key: str) -> None:
+        strategy = self.controller._strategy_by_key(key)
+        if strategy is None:
+            return
+        rating = self.controller.config.ratings.get(key, {})
+        log_path = self._strategy_log_path(key)
+        lines = [
+            f"Стратегия: {strategy.name}",
+            f"Файл: {strategy.filename}",
+            f"Запуск: {strategy.exe_name}",
+            f"Валидна: {'да' if strategy.valid else 'нет'}",
+        ]
+        if strategy.validation_errors:
+            lines.append("Ошибки: " + "; ".join(strategy.validation_errors))
+        if strategy.warnings:
+            lines.append("Предупреждения: " + "; ".join(strategy.warnings))
+        if rating:
+            lines.append(
+                f"Последняя проверка: {rating.get('tested_at', '—')}, "
+                f"успех {rating.get('success_rate', '—')}"
+            )
+            if rating.get("error"):
+                lines.append("Ошибка: " + str(rating["error"]))
+        lines.append("")
+        lines.append("Аргументы:")
+        lines.append(" ".join(strategy.args))
+        if log_path:
+            lines.append("")
+            lines.append("Лог winws: " + str(log_path))
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Детали: {strategy.name}")
+        dialog.resize(760, 480)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText("\n".join(lines))
+        layout.addWidget(text, 1)
+        buttons = QHBoxLayout()
+        copy_button = QPushButton("Скопировать команду")
+        open_button = QPushButton("Открыть лог")
+        open_button.setEnabled(log_path is not None)
+        close_button = QPushButton("Закрыть")
+        buttons.addWidget(copy_button)
+        buttons.addWidget(open_button)
+        buttons.addStretch(1)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+        copy_button.clicked.connect(
+            lambda: QApplication.clipboard().setText(" ".join(strategy.args))
+        )
+        if log_path is not None:
+            open_button.clicked.connect(
+                lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_path)))
+            )
+        close_button.clicked.connect(dialog.accept)
+        dialog.exec()
 
     def _selected_key(self) -> str | None:
         items = self.table.selectedItems()

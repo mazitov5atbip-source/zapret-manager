@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import shutil
 import tempfile
 import threading
@@ -15,8 +16,8 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
-from .applog import FileLogger
+from . import autostart, bcu, conflicts, diagnostics, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
+from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
 from .version import APP_VERSION
@@ -72,13 +73,23 @@ class Controller(QObject):
     services_changed = pyqtSignal(object)  # {"discord": bool, ...}
     manager_update_available = pyqtSignal(object)
     bcu_changed = pyqtSignal(bool)
+    bcu_update_available = pyqtSignal(object)
+    download_progress = pyqtSignal(object)
+    custom_sites_changed = pyqtSignal(object)
+    site_status_changed = pyqtSignal(object)
+    game_server_status = pyqtSignal(object)
     quit_requested = pyqtSignal()
 
     def __init__(self, config: Config, root: Path | None) -> None:
         super().__init__()
         self.config = config
         self.root = root
-        self.logger = FileLogger(paths.logs_dir())
+        self.logger = FileLogger(
+            paths.logs_dir(),
+            keep_days=self.config.settings.log_keep_days,
+            level=self.config.settings.log_level,
+            max_bytes=self.config.settings.log_max_mb * 1024 * 1024,
+        )
         self.winws = WinwsManager(root or paths.app_dir(), paths.logs_dir(), self._log)
         self.strategies: list[Strategy] = []
         self.status = STATUS_STOPPED
@@ -99,6 +110,12 @@ class Controller(QObject):
         self._video_fail_streak = 0
         self._last_conflict_check = 0.0
         self._last_game_check = 0.0
+        self._last_log_prune = 0.0
+        self._last_site_check = 0.0
+        self.site_status: dict[str, dict[str, Any]] = {}
+        self._download_cancel = threading.Event()
+        self.bcu_update_tag = ""
+        self._last_benchmark_ok: bool | None = None
         self._game_server_ok: bool | None = None
         self._conflict_seen: set[str] = set()
         self._last_switch_at = 0.0
@@ -128,6 +145,15 @@ class Controller(QObject):
         self._log(level, message)
 
     def _notify(self, level: str, title: str, message: str) -> None:
+        settings = self.config.settings
+        if settings.notify_errors_only and level not in ("warning", "error"):
+            return
+        if (
+            settings.notify_fullscreen
+            and level == "info"
+            and conflicts.is_fullscreen()
+        ):
+            return
         try:
             self.notify.emit(level, title, message)
         except RuntimeError:
@@ -326,9 +352,118 @@ class Controller(QObject):
             self._submit("switch", self._job_reconnect, dedupe=True)
         if "minecraft_server" in changes:
             self._submit("game-check", self._job_check_game_server, dedupe=True)
+        if "youtube_ws" in changes and self.root is not None:
+            message = service_lists.set_youtube_ws(
+                self.root, self.config.settings.youtube_ws
+            )
+            if message:
+                self._log("INFO", message)
+            self._cancel.clear()
+            self._submit("switch", self._job_reconnect, dedupe=True)
+        if {"log_level", "log_max_mb", "log_keep_days"} & set(changes):
+            current = self.config.settings
+            self.logger.configure(
+                level=current.log_level,
+                max_bytes=current.log_max_mb * 1024 * 1024,
+                keep_days=current.log_keep_days,
+            )
+        if {"log_keep_days", "log_total_mb", "log_archive"} & set(changes):
+            self._prune_winws_logs()
         if "force_tcp" in changes:
             self._submit("force-tcp", self._apply_force_tcp, dedupe=True)
         return settings
+
+    def add_custom_site(
+        self, value: str, mode: str = "bypass"
+    ) -> tuple[bool, str]:
+        domain = service_lists.normalize_site(value)
+        if not domain:
+            return False, (
+                "Не удалось распознать домен. Пример: https://example.com/path"
+            )
+        bypass = list(self.config.settings.custom_sites)
+        excluded = list(self.config.settings.excluded_sites)
+        if mode == "exclude":
+            if domain in excluded:
+                return False, f"Домен уже исключён: {domain}"
+            if domain in bypass:
+                bypass.remove(domain)
+            excluded.append(domain)
+        else:
+            if domain in bypass:
+                return False, f"Домен уже добавлен: {domain}"
+            if domain in excluded:
+                excluded.remove(domain)
+            bypass.append(domain)
+        self.config.update_settings(
+            custom_sites=bypass, excluded_sites=excluded
+        )
+        if self.root is not None:
+            message = service_lists.set_custom_sites(self.root, bypass)
+            if message:
+                self._log("INFO", message)
+            message = service_lists.set_excluded_sites(self.root, excluded)
+            if message:
+                self._log("INFO", message)
+            self._cancel.clear()
+            self._submit("switch", self._job_reconnect, dedupe=True)
+        self._log(
+            "INFO",
+            f"{'Исключён' if mode == 'exclude' else 'Добавлен'} сайт: {domain}",
+        )
+        self.custom_sites_changed.emit(bypass)
+        return True, domain
+
+    def remove_custom_site(
+        self, domain: str, mode: str = "bypass"
+    ) -> tuple[bool, str]:
+        bypass = list(self.config.settings.custom_sites)
+        excluded = list(self.config.settings.excluded_sites)
+        target = excluded if mode == "exclude" else bypass
+        if domain not in target:
+            return False, f"Домен не найден: {domain}"
+        target.remove(domain)
+        self.config.update_settings(
+            custom_sites=bypass, excluded_sites=excluded
+        )
+        if self.root is not None:
+            message = service_lists.set_custom_sites(self.root, bypass)
+            if message:
+                self._log("INFO", message)
+            message = service_lists.set_excluded_sites(self.root, excluded)
+            if message:
+                self._log("INFO", message)
+            self._cancel.clear()
+            self._submit("switch", self._job_reconnect, dedupe=True)
+        self._log("INFO", f"Удалён сайт: {domain}")
+        self.custom_sites_changed.emit(bypass)
+        return True, domain
+
+    def set_minecraft_server(self, value: str) -> tuple[bool, str]:
+        text = str(value or "").strip()
+        if text:
+            if text.isdigit():
+                return False, "Укажите домен или IP, а не только порт"
+            if "://" in text:
+                from urllib.parse import urlsplit
+
+                parts = urlsplit(text)
+                host = (parts.hostname or "").strip()
+                port = parts.port or 25565
+                if not host:
+                    return False, "Неверный адрес. Пример: myserver.example.com:25565"
+                text = f"{host}:{port}"
+            parsed = probes.parse_server_address(text)
+            if parsed is None:
+                return False, "Неверный адрес. Пример: myserver.example.com:25565"
+            host, port = parsed
+            if not host or " " in host or not re.fullmatch(
+                r"[A-Za-z0-9._:-]+", host
+            ):
+                return False, "Неверный адрес. Пример: myserver.example.com:25565"
+            text = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        self.update_settings(minecraft_server=text)
+        return True, text
 
     def set_autostart(self, enabled: bool) -> tuple[bool, str]:
         ok, message = autostart.enable() if enabled else autostart.disable()
@@ -375,9 +510,41 @@ class Controller(QObject):
     def install_bcu(self) -> None:
         self._submit("bcu-install", self._job_install_bcu, dedupe=True)
 
+    def update_bcu(self) -> None:
+        self._submit("bcu-update", self._job_install_bcu, dedupe=True)
+
+    def cancel_download(self) -> None:
+        self._download_cancel.set()
+        self._log("WARN", "Скачивание отменено пользователем")
+
+    def check_bcu_update(self) -> None:
+        self._submit("bcu-check", self._job_check_bcu, dedupe=True)
+
+    def _job_check_bcu(self) -> None:
+        available, tag = bcu.update_available()
+        self.bcu_update_tag = tag if available else ""
+        self.bcu_update_available.emit(self.bcu_update_tag or None)
+        if available and tag:
+            self._log("INFO", f"BCU: доступно обновление {tag}")
+
+    def remove_bcu(self) -> None:
+        self._submit("bcu-remove", self._job_remove_bcu, dedupe=True)
+
+    def _job_remove_bcu(self) -> None:
+        removed = bcu.remove()
+        if removed:
+            self._log("INFO", "BCU: удалён — " + "; ".join(str(p) for p in removed))
+            self._notify("info", "Zapret Manager", "Bulk Crap Uninstaller удалён")
+        else:
+            self._log("WARN", "BCU: папка не найдена")
+        self.bcu_update_tag = ""
+        self.bcu_update_available.emit(None)
+        self.bcu_changed.emit(False)
+
     def _job_install_bcu(self) -> None:
         if self._stop.is_set():
             return
+        self._download_cancel.clear()
         self._log("INFO", "BCU: поиск портативной версии на GitHub…")
         try:
             release = bcu.fetch_portable()
@@ -386,14 +553,58 @@ class Controller(QObject):
                 "INFO",
                 f"BCU: {release.tag}, {release.asset_name} ({size_mb:.0f} МБ)",
             )
-            bcu.install(release, self._log)
+
+            def progress(received: int, total: int) -> None:
+                self.download_progress.emit(
+                    {
+                        "kind": "bcu",
+                        "received": received,
+                        "total": total or release.size,
+                        "label": f"BCU {release.tag}",
+                    }
+                )
+
+            bcu.install(
+                release,
+                self._log,
+                progress=progress,
+                should_cancel=self._download_cancel.is_set,
+            )
         except Exception as exc:  # noqa: BLE001
-            self._log("ERROR", f"BCU: {exc}")
-            self._notify("error", "Zapret Manager", f"BCU: {exc}")
+            cancelled = "отменено" in str(exc).lower()
+            self._log("WARN" if cancelled else "ERROR", f"BCU: {exc}")
+            if not cancelled:
+                self._notify("error", "Zapret Manager", f"BCU: {exc}")
+            self.download_progress.emit({"kind": "bcu", "done": True, "cancelled": cancelled})
             self.bcu_changed.emit(bcu.is_installed())
             return
+        self.download_progress.emit({"kind": "bcu", "done": True})
         self._notify("info", "Zapret Manager", "Bulk Crap Uninstaller установлен")
         self.bcu_changed.emit(True)
+        self.check_bcu_update()
+
+    def export_diagnostics(self, destination: Path) -> None:
+        self._submit(
+            "diagnostics",
+            lambda: self._job_export_diagnostics(destination),
+            dedupe=True,
+        )
+
+    def _job_export_diagnostics(self, destination: Path) -> None:
+        try:
+            diagnostics.build_diagnostics(
+                destination,
+                self.config.path,
+                self.root,
+                self.strategies,
+                self.zapret_version,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log("ERROR", f"Диагностика: {exc}")
+            self._notify("error", "Zapret Manager", f"Не удалось собрать диагностику: {exc}")
+            return
+        self._log("INFO", f"Диагностика сохранена: {destination}")
+        self._notify("info", "Zapret Manager", f"Диагностика сохранена: {destination}")
 
     def update_all(self) -> None:
         """Проверить и обновить zapret, затем сам Zapret Manager."""
@@ -473,19 +684,63 @@ class Controller(QObject):
     def restore_backup(self) -> None:
         self._submit("restore", self._job_restore_backup, dedupe=True)
 
-    def _job_restore_backup(self) -> None:
+    def restore_backup_path(self, backup: Path) -> None:
+        self._submit(
+            "restore", lambda: self._job_restore_backup(backup), dedupe=True
+        )
+
+    def list_backups(self) -> list[Path]:
+        return updater.list_backups(paths.data_dir() / "backup")
+
+    def _rollback_zapret(self, backup: Path, reason: str) -> bool:
+        if self.root is None:
+            return False
+        self.winws.kill_all("откат обновления")
+        try:
+            messages = updater.restore_backup(self.root, backup)
+        except Exception as exc:  # noqa: BLE001
+            self._log("ERROR", f"Авто-откат не удался: {exc}")
+            self._notify("error", "Zapret Manager", f"Авто-откат не удался: {exc}")
+            return False
+        for message in messages:
+            self._log("INFO", message)
+        detected = updater.detect_local_version(self.root)
+        if detected:
+            self.config.zapret_version = detected
+            self.zapret_version_changed.emit(detected)
+        self.current = None
+        self.strategy_changed.emit("")
+        self.rescan()
+        self._prepare_lists()
+        self._log("WARN", f"Выполнен откат zapret: {reason}")
+        self._notify(
+            "warning",
+            "Zapret Manager",
+            f"Обновление откатено: {reason}. Восстановлена резервная копия.",
+        )
+        last = self._strategy_by_key(self.config.last_strategy)
+        if last is not None:
+            self._submit(
+                "rollback-run",
+                lambda: self._job_switch(last.key),
+                dedupe=True,
+            )
+        return True
+
+    def _job_restore_backup(self, backup: Path | None = None) -> None:
         if self.root is None or self._stop.is_set():
             return
         backups = updater.list_backups(paths.data_dir() / "backup")
-        if not backups:
+        if not backups and backup is None:
             self._log("WARN", "Резервных копий zapret не найдено")
             self._notify("warning", "Zapret Manager", "Резервных копий zapret не найдено")
             return
+        chosen = backup or backups[0]
         self._cancel.clear()
         self._set_status(STATUS_TESTING, "Восстановление резервной копии zapret…")
         self.winws.kill_all("восстановление резервной копии")
         try:
-            messages = updater.restore_backup(self.root, backups[0])
+            messages = updater.restore_backup(self.root, chosen)
         except Exception as exc:  # noqa: BLE001
             self._log("ERROR", f"Восстановление не удалось: {exc}")
             self._set_status(STATUS_ERROR, f"Восстановление не удалось: {exc}")
@@ -735,6 +990,17 @@ class Controller(QObject):
         message = service_lists.set_rutracker(self.root, settings.rutracker)
         if message:
             self._log("INFO", message)
+        message = service_lists.set_custom_sites(self.root, settings.custom_sites)
+        if message:
+            self._log("INFO", message)
+        message = service_lists.set_excluded_sites(
+            self.root, settings.excluded_sites
+        )
+        if message:
+            self._log("INFO", message)
+        message = service_lists.set_youtube_ws(self.root, settings.youtube_ws)
+        if message:
+            self._log("INFO", message)
         server = settings.minecraft_server.strip()
         if server:
             parsed = probes.parse_server_address(server)
@@ -758,27 +1024,21 @@ class Controller(QObject):
         quic_block.apply(self.config.settings.force_tcp, self._log)
 
     def _prune_winws_logs(self) -> None:
-        try:
-            logs = paths.logs_dir()
-            cutoff = time.time() - 14 * 86400
-            files = sorted(
-                logs.glob("winws-*.log"),
-                key=lambda item: item.stat().st_mtime,
-                reverse=True,
-            )
-            for index, path in enumerate(files):
-                try:
-                    stat = path.stat()
-                    if (
-                        index >= 100
-                        or stat.st_mtime < cutoff
-                        or stat.st_size > 50 * 1024 * 1024
-                    ):
-                        path.unlink()
-                except OSError:
-                    continue
-        except OSError:
-            pass
+        settings = self.config.settings
+        removed = prune_logs(
+            paths.logs_dir(),
+            keep_days=settings.log_keep_days,
+            total_mb=settings.log_total_mb,
+            winws_keep=100,
+            winws_keep_days=settings.log_keep_days,
+            crash_keep=20,
+            crash_days=30,
+            archive=settings.log_archive,
+        )
+        total = sum(removed.values())
+        if total:
+            self._log("DEBUG", f"Логи: удалено файлов — {total}")
+        self._last_log_prune = time.monotonic()
 
     def _job_check_dns(self) -> None:
         try:
@@ -810,6 +1070,28 @@ class Controller(QObject):
         self._conflict_seen = messages
         self._last_conflict_check = time.monotonic()
 
+    def check_sites(self) -> None:
+        self._submit("sites-check", self._job_check_sites, dedupe=True)
+
+    def _job_check_sites(self) -> None:
+        settings = self.config.settings
+        addresses = list(settings.custom_sites) + list(settings.excluded_sites)
+        if not addresses:
+            self.site_status = {}
+            self.site_status_changed.emit({})
+            self._last_site_check = time.monotonic()
+            return
+        statuses: dict[str, dict[str, Any]] = {}
+        timeout = min(10.0, max(3.0, settings.request_timeout + 2.0))
+        for domain in addresses:
+            ok, ms, detail = probes.check_site(domain, timeout)
+            statuses[domain] = {"ok": ok, "ms": ms, "detail": detail}
+            if not ok:
+                self._log("WARN", f"Сайт {domain}: недоступен — {detail}")
+        self.site_status = statuses
+        self._last_site_check = time.monotonic()
+        self.site_status_changed.emit(statuses)
+
     def _job_check_game_server(self) -> None:
         address = self.config.settings.minecraft_server.strip()
         if not address:
@@ -836,6 +1118,9 @@ class Controller(QObject):
                 )
         self._game_server_ok = ok
         self._last_game_check = time.monotonic()
+        self.game_server_status.emit(
+            {"address": address, "ok": ok, "ms": ms, "error": error}
+        )
 
     def _job_startup(self) -> None:
         if self.root is None or not self.strategies:
@@ -851,6 +1136,8 @@ class Controller(QObject):
         self._apply_force_tcp()
         self._job_check_conflicts()
         self._job_check_game_server()
+        self._job_check_sites()
+        self._submit("bcu-check", self._job_check_bcu, dedupe=True)
         if self.config.settings.autostart:
             ok, message = autostart.repair_if_needed()
             self._log("INFO" if ok else "WARN", f"Автозапуск: {message}")
@@ -886,6 +1173,7 @@ class Controller(QObject):
             return
 
         settings = self.config.settings
+        self._last_benchmark_ok = None
         self._set_status(STATUS_TESTING, f"Перебор стратегий ({reason})…")
         self._log(
             "INFO",
@@ -905,7 +1193,20 @@ class Controller(QObject):
         self.current = None
         self.strategy_changed.emit("")
 
-        candidates = self._ordered_candidates()
+        candidates = [strategy for strategy in self._ordered_candidates() if strategy.valid]
+        skipped = [strategy for strategy in self._ordered_candidates() if not strategy.valid]
+        for strategy in skipped:
+            self._log(
+                "WARN",
+                f"Стратегия «{strategy.name}» пропущена: "
+                + "; ".join(strategy.validation_errors),
+            )
+        if not candidates:
+            self._set_status(
+                STATUS_ERROR, "Все стратегии невалидны — проверьте файлы zapret"
+            )
+            self._log("ERROR", "Все стратегии невалидны, запускать нечего")
+            return
         total = len(candidates)
         working: list[tuple[Strategy, probes.Report]] = []
         partial: list[tuple[Strategy, probes.Report]] = []
@@ -960,6 +1261,7 @@ class Controller(QObject):
                         keep_running = True
                         self._activate(strategy, report)
                         self.progress.emit(index, total, strategy.name)
+                        self._last_benchmark_ok = True
                         return
                 else:
                     partial.append((strategy, report))
@@ -987,6 +1289,7 @@ class Controller(QObject):
             self.winws.kill_all("фиксация стратегии")
             if self._try_strategy(strategy, full=True):
                 self._notify("info", "Zapret Manager", f"Выбрана стратегия: {strategy.name}")
+                self._last_benchmark_ok = True
                 return
             self._log("WARN", f"Не удалось повторно запустить «{strategy.name}»")
 
@@ -1007,8 +1310,10 @@ class Controller(QObject):
                     "Ни одна стратегия не прошла полную проверку. "
                     "Запущена лучшая из частичных.",
                 )
+                self._last_benchmark_ok = True
                 return
 
+        self._last_benchmark_ok = False
         self._log("ERROR", "Ни одна стратегия не заработала")
         self._set_status(
             STATUS_ERROR,
@@ -1206,12 +1511,13 @@ class Controller(QObject):
         self.winws.kill_all("обновление zapret")
         time.sleep(1.0)  # драйвер WinDivert отпускает файлы не мгновенно
         temp_dir = Path(tempfile.mkdtemp(prefix="zm-update-"))
+        backup: Path | None = None
         try:
             archive = updater.download(
                 release, temp_dir / f"zapret-{release.tag}.zip", self._log
             )
             source = updater.extract(archive, temp_dir / "src")
-            _, messages = updater.install_release(
+            backup, messages = updater.install_release(
                 self.root, source, paths.data_dir() / "backup", self._log
             )
             for message in messages:
@@ -1246,6 +1552,19 @@ class Controller(QObject):
             self._job_benchmark(
                 self.config.settings.quick_search, f"обновление {release.tag}"
             )
+            if (
+                self._last_benchmark_ok is False
+                and backup is not None
+                and self.config.settings.auto_rollback
+                and not self._stop.is_set()
+                and not self._cancel.is_set()
+            ):
+                self._log(
+                    "WARN",
+                    "Новая версия zapret не дала рабочих стратегий — откатываю",
+                )
+                self._rollback_zapret(backup, "новая версия не работает")
+                return False
         else:
             last = self._strategy_by_key(self.config.last_strategy)
             if last is not None:
@@ -1352,6 +1671,10 @@ class Controller(QObject):
             self._job_check_conflicts()
         if time.monotonic() - self._last_game_check > 300:
             self._job_check_game_server()
+        if time.monotonic() - self._last_site_check > 600:
+            self._job_check_sites()
+        if time.monotonic() - self._last_log_prune > 6 * 3600:
+            self._prune_winws_logs()
         settings = self.config.settings
         if not settings.watchdog_enabled:
             return

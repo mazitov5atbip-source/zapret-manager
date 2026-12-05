@@ -206,6 +206,10 @@ class WinwsManager:
 
     # ------------------------------------------------------------------ paths
     @property
+    def last_log_path(self) -> Path | None:
+        return self._log_path
+
+    @property
     def exe(self) -> Path:
         for name in ("winws.exe", "winws2.exe"):
             candidate = self.root / "bin" / name

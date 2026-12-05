@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 import threading
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,25 @@ class Settings:
     minecraft_server: str = ""
     # Добавлять домены rutracker в список обхода zapret.
     rutracker: bool = False
+    # Свои сайты/серверы для списка обхода zapret (нормализованные домены).
+    custom_sites: list[str] = field(default_factory=list)
+    # Сайты, которые нужно исключить из обхода zapret.
+    excluded_sites: list[str] = field(default_factory=list)
+    # Логи: уровень записи, срок хранения, размеры.
+    log_level: str = "INFO"
+    log_keep_days: int = 14
+    log_max_mb: int = 10
+    log_total_mb: int = 200
+    log_archive: bool = False
+    # Автоматически откатывать zapret, если после обновления нет рабочих стратегий.
+    auto_rollback: bool = True
+    # Режим YouTube WS: auto/disabled/ws-fake/ws-disorder/ws-disorder2.
+    youtube_ws: str = "auto"
+    # Уведомления: только ошибки / не беспокоить в полноэкранном режиме.
+    notify_errors_only: bool = False
+    notify_fullscreen: bool = True
+    # Тема: light/dark/system.
+    theme: str = "light"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "Settings":
@@ -65,6 +84,35 @@ class Settings:
         self.request_timeout = max(2.0, min(10.0, float(self.request_timeout)))
         self.bench_wait = max(1.0, min(10.0, float(self.bench_wait)))
         self.min_success_rate = max(0.0, min(1.0, float(self.min_success_rate)))
+        sites: list[str] = []
+        seen: set[str] = set()
+        for item in self.custom_sites if isinstance(self.custom_sites, list) else []:
+            text = str(item).strip().lower()
+            if text and text not in seen:
+                seen.add(text)
+                sites.append(text)
+        self.custom_sites = sites
+        excluded: list[str] = []
+        excluded_seen: set[str] = set()
+        for item in self.excluded_sites if isinstance(self.excluded_sites, list) else []:
+            text = str(item).strip().lower()
+            if text and text not in excluded_seen and text not in seen:
+                excluded_seen.add(text)
+                excluded.append(text)
+        self.excluded_sites = excluded
+        level = str(self.log_level or "INFO").upper()
+        self.log_level = level if level in ("DEBUG", "INFO", "WARN", "ERROR") else "INFO"
+        self.log_keep_days = max(1, min(365, int(self.log_keep_days)))
+        self.log_max_mb = max(1, min(100, int(self.log_max_mb)))
+        self.log_total_mb = max(50, min(2000, int(self.log_total_mb)))
+        ws = str(self.youtube_ws or "auto").lower()
+        if ws not in ("auto", "disabled", "ws-fake", "ws-disorder", "ws-disorder2"):
+            ws = "auto"
+        self.youtube_ws = ws
+        theme = str(self.theme or "light").lower()
+        if theme not in ("light", "dark", "system"):
+            theme = "light"
+        self.theme = theme
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

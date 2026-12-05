@@ -426,6 +426,37 @@ def check_game_server(
         return False, None, str(exc)
 
 
+def check_site(domain: str, timeout: float = 6.0) -> tuple[bool, float | None, str]:
+    """HTTP/HTTPS-проверка сайта из списка «Мои адреса»."""
+    host = str(domain or "").strip()
+    if not host:
+        return False, None, "пустой адрес"
+    last_error = ""
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{host}/"
+        started = time.perf_counter()
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+        )
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=_ssl_context()),
+        )
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                elapsed = (time.perf_counter() - started) * 1000
+                return True, elapsed, f"HTTP {response.status}"
+        except urllib.error.HTTPError as exc:
+            if exc.code in (200, 204, 301, 302, 400, 401, 403, 404, 429):
+                elapsed = (time.perf_counter() - started) * 1000
+                return True, elapsed, f"HTTP {exc.code}"
+            last_error = f"HTTP {exc.code}"
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+    return False, None, last_error
+
+
 def base_internet_ok(timeout: float = 2.0, cache_seconds: float = 4.0) -> bool:
     """Проверка наличия интернета по TCP до публичных DNS (не ICMP)."""
     global _BASE_CACHE

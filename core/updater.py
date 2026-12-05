@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -265,6 +266,22 @@ def _files_equal(left: Path, right: Path) -> bool:
         return False
 
 
+def _stop_windivert(
+    log: Callable[[str, str], None] | None = None,
+) -> None:
+    if log:
+        log("WARN", "Файл занят: пробую остановить службу WinDivert")
+    try:
+        subprocess.run(
+            ["sc", "stop", "WinDivert"],
+            capture_output=True,
+            timeout=10,
+            creationflags=0x08000000,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _copy_file(
     source: Path,
     target: Path,
@@ -281,6 +298,8 @@ def _copy_file(
             last_error = exc
             if log and attempt == 0:
                 log("WARN", f"Файл занят, ждём освобождения: {target.name}")
+            if attempt == 10:
+                _stop_windivert(log)
         except OSError as exc:
             raise UpdaterError(f"Не удалось скопировать {target.name}: {exc}") from exc
         time.sleep(0.5)

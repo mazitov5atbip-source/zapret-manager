@@ -266,6 +266,22 @@ QFrame#sidebar {
     border: 1px solid #e2e8f0;
     border-radius: 14px;
 }
+QToolButton#sitesButton {
+    background: #ffffff;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-weight: 600;
+}
+QToolButton#sitesButton:hover {
+    background: #f1f5f9;
+}
+QToolButton#sitesButton::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: 6px;
+}
 QFrame#statusCard {
     background: #ffffff;
     border: 1px solid #e2e8f0;

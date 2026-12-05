@@ -99,8 +99,8 @@ def installed_version() -> str:
         return ""
     try:
         marker = (exe.parent / "version.txt").read_text(
-            encoding="utf-8", errors="replace"
-        ).strip()
+            encoding="utf-8-sig", errors="replace"
+        ).strip().lstrip("\ufeff")
         if marker:
             return marker
     except OSError:
@@ -152,6 +152,8 @@ def download(
     destination: Path,
     log: Callable[[str, str], None] | None = None,
     timeout: float = 180.0,
+    progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     request = urllib.request.Request(release.url, headers={"User-Agent": USER_AGENT})
@@ -161,11 +163,20 @@ def download(
         with _opener().open(request, timeout=timeout) as response, destination.open(
             "wb"
         ) as handle:
+            total = int(response.headers.get("Content-Length") or release.size or 0)
+            received = 0
             while True:
+                if should_cancel and should_cancel():
+                    raise BcuError("Скачивание отменено")
                 chunk = response.read(256 * 1024)
                 if not chunk:
                     break
                 handle.write(chunk)
+                received += len(chunk)
+                if progress:
+                    progress(received, total)
+    except BcuError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise BcuError(f"Не удалось скачать BCU: {exc}") from exc
 
@@ -188,12 +199,20 @@ def download(
 def install(
     release: BcuRelease | None = None,
     log: Callable[[str, str], None] | None = None,
+    progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> Path:
     """Скачивает и распаковывает BCU в %LOCALAPPDATA%\\ZapretManager\\tools."""
     release = release or fetch_portable()
     temp_dir = Path(tempfile.mkdtemp(prefix="zm-bcu-"))
     try:
-        archive = download(release, temp_dir / release.asset_name, log)
+        archive = download(
+            release,
+            temp_dir / release.asset_name,
+            log,
+            progress=progress,
+            should_cancel=should_cancel,
+        )
         unpacked = temp_dir / "unpacked"
         unpacked.mkdir(parents=True, exist_ok=True)
         try:
@@ -215,12 +234,21 @@ def install(
         source = executable.parent
 
         target = install_dir()
+        settings_data = None
+        settings_path = target / "BCUninstaller.settings"
+        try:
+            if settings_path.is_file():
+                settings_data = settings_path.read_bytes()
+        except OSError:
+            settings_data = None
         if target.exists():
             shutil.rmtree(target, ignore_errors=True)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, target)
         try:
             (target / "version.txt").write_text(release.tag, encoding="utf-8")
+            if settings_data is not None:
+                (target / "BCUninstaller.settings").write_bytes(settings_data)
         except OSError:
             pass
         if log:
@@ -228,6 +256,47 @@ def install(
         return target
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def remove() -> list[Path]:
+    """Удаляет BCU из данных приложения и рядом с exe (Full)."""
+    from . import paths
+
+    removed: list[Path] = []
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "BCUninstaller.exe", "/T"],
+            capture_output=True,
+            timeout=10,
+            creationflags=0x08000000,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for target in (install_dir(), paths.app_dir() / "tools" / "BCUninstaller"):
+        try:
+            resolved = target.resolve()
+        except OSError:
+            continue
+        if not resolved.is_dir():
+            continue
+        shutil.rmtree(resolved, ignore_errors=True)
+        if not resolved.exists():
+            removed.append(resolved)
+    return removed
+
+
+def update_available() -> tuple[bool, str]:
+    """Проверяет, есть ли более новая портативная версия BCU."""
+    from .updater import is_newer
+
+    current = installed_version()
+    try:
+        release = fetch_portable()
+    except BcuError:
+        return False, ""
+    if not current:
+        return True, release.tag
+    return is_newer(release.tag, current), release.tag
 
 
 def launch() -> subprocess.Popen[bytes] | None:

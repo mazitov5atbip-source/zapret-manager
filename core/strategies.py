@@ -28,6 +28,11 @@ class Strategy:
     args: tuple[str, ...]
     exe_name: str = "winws.exe"
     warnings: tuple[str, ...] = ()
+    validation_errors: tuple[str, ...] = ()
+
+    @property
+    def valid(self) -> bool:
+        return not self.validation_errors
 
     @property
     def key(self) -> str:
@@ -237,6 +242,44 @@ def _extract_command(text: str) -> tuple[str, str] | None:
     return None
 
 
+def _validate_strategy(
+    args: list[str], root: Path, exe_name: str
+) -> tuple[str, ...]:
+    errors: list[str] = []
+    executable = root / "bin" / exe_name
+    if not executable.is_file():
+        errors.append(f"нет файла {executable}")
+    for arg in args:
+        lowered = arg.lower()
+        if lowered.startswith("--lua-init="):
+            value = arg.split("=", 1)[1].lstrip("@").strip('"')
+            looks_like_file = (
+                value.lower().endswith(".lua")
+                or "\\" in value
+                or "/" in value
+            )
+            if looks_like_file and value and not Path(value).is_file():
+                errors.append(f"нет Lua-файла: {value}")
+            continue
+        if not lowered.startswith(
+            (
+                "--dpi-desync-fake-",
+                "--dpi-desync-split-",
+            )
+        ):
+            continue
+        if "=" not in arg:
+            continue
+        value = arg.split("=", 1)[1].strip('"')
+        if not value or value.lower().startswith("0x"):
+            continue
+        if not any(separator in value for separator in ("\\", "/", ":")):
+            continue
+        if not Path(value).is_file():
+            errors.append(f"нет файла: {value}")
+    return tuple(dict.fromkeys(errors))
+
+
 def parse_strategy_file(path: Path, root: Path) -> Strategy | None:
     try:
         text = _decode(path.read_bytes())
@@ -279,6 +322,7 @@ def parse_strategy_file(path: Path, root: Path) -> Strategy | None:
         args=tuple(cleaned),
         exe_name=exe_name,
         warnings=tuple(dict.fromkeys(warnings)),
+        validation_errors=_validate_strategy(cleaned, root, exe_name),
     )
 
 
