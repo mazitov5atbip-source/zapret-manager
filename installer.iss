@@ -1,9 +1,9 @@
 ; Inno Setup script for Zapret Manager.
-; Build: ISCC.exe /DMyAppVersion=1.6.0.0 installer.iss
+; Build: ISCC.exe /DMyAppVersion=1.6.0.1 installer.iss
 ; Requires dist\ZapretManager.exe.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.0.0"
+  #define MyAppVersion "1.6.0.1"
 #endif
 
 #define MyAppName "Zapret Manager"

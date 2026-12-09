@@ -307,10 +307,9 @@ def set_youtube_ws(root: Path, mode: str) -> str | None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if normalized == "auto":
-            if path.is_file():
-                path.unlink()
-                return "YouTube WS: автоматический режим (файл отключён)"
-            return None
+            # В service.bat отсутствие файла означает ws-disorder (режим по
+            # умолчанию), поэтому «Авто (по zapret)» — это не «выключено».
+            normalized = "ws-disorder"
         text = f"mode={normalized}\n"
         if path.is_file() and path.read_text(encoding="utf-8", errors="replace") == text:
             return None

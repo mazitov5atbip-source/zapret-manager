@@ -167,6 +167,10 @@ def _youtube_ws(root: Path) -> tuple[str, str]:
                     break
         except OSError:
             pass
+    # service.bat при отсутствии файла включает ws-disorder по умолчанию.
+    # «Авто (по zapret)» должно повторять это поведение, а не отключать WS.
+    if not path.is_file() or mode in ("", "auto"):
+        mode = "ws-disorder"
     actions = {
         "ws-fake": (
             "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:"

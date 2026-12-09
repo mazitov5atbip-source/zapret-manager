@@ -1,7 +1,8 @@
-"""Force TCP: блокировка QUIC (UDP 443) для браузеров через брандмауэр Windows.
+"""Force TCP: отключение QUIC (UDP 443) для браузеров.
 
-Помогает, когда YouTube заикается из-за QUIC, который провайдер режет.
-Правила создаются только для найденных браузеров и удаляются при выключении.
+Для Chromium-браузеров используется политика QuicAllowed=0 — браузер сразу
+идёт по TCP, без «чёрной дыры» и таймаутов. Для Firefox остаётся правило
+брандмауэра. Всё снимается при выключении.
 """
 
 from __future__ import annotations
@@ -13,6 +14,16 @@ from typing import Callable
 
 CREATE_NO_WINDOW = 0x08000000
 RULE_PREFIX = "ZapretManager-QUIC"
+
+# Chromium-браузеры понимают политику QuicAllowed через реестр.
+_POLICY_KEYS = {
+    "Chrome": r"SOFTWARE\Policies\Google\Chrome",
+    "Edge": r"SOFTWARE\Policies\Microsoft\Edge",
+    "Brave": r"SOFTWARE\Policies\BraveSoftware\Brave",
+    "Vivaldi": r"SOFTWARE\Policies\Vivaldi",
+    "Opera": r"SOFTWARE\Policies\Opera Software\Opera",
+    "Yandex": r"SOFTWARE\Policies\YandexBrowser",
+}
 
 
 def _browser_paths() -> dict[str, tuple[str, ...]]:
@@ -71,25 +82,82 @@ def _run(arguments: list[str]) -> tuple[int, str]:
         return -1, str(exc)
 
 
+def _installed(name: str) -> bool:
+    return any(Path(path).is_file() for path in _browser_paths().get(name, ()))
+
+
 def _delete_rules(log: Callable[[str, str], None] | None = None) -> None:
     for name in _browser_paths():
         _run(["delete", "rule", f"name={RULE_PREFIX}-{name}"])
 
 
+def _set_policy(key: str, enabled: bool) -> bool:
+    try:
+        import winreg
+    except ImportError:
+        return False
+    try:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_SET_VALUE
+        ) as handle:
+            if enabled:
+                winreg.SetValueEx(handle, "QuicAllowed", 0, winreg.REG_DWORD, 0)
+            else:
+                try:
+                    winreg.DeleteValue(handle, "QuicAllowed")
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
+
+
+def _apply_policy(enabled: bool, log: Callable[[str, str], None] | None = None) -> None:
+    """Включает/выключает QUIC через политику Chromium-браузеров."""
+    applied: list[str] = []
+    failed: list[str] = []
+    for name, key in _POLICY_KEYS.items():
+        # При включении трогаем только установленные браузеры,
+        # при выключении чистим все ключи.
+        if enabled and not _installed(name):
+            continue
+        if _set_policy(key, enabled):
+            applied.append(name)
+        elif enabled:
+            failed.append(name)
+    if log:
+        if failed:
+            log(
+                "WARN",
+                "Force TCP: политика QUIC не применена для "
+                + ", ".join(failed)
+                + " (нужны права администратора)",
+            )
+        if applied and enabled:
+            log(
+                "INFO",
+                "Force TCP: QuicAllowed=0 для "
+                + ", ".join(applied)
+                + ". Перезапустите браузер.",
+            )
+
+
 def apply(enabled: bool, log: Callable[[str, str], None] | None = None) -> None:
-    """Включает/выключает блокировку QUIC для найденных браузеров."""
+    """Включает/выключает обход QUIC для браузеров."""
     _delete_rules(log)
+    _apply_policy(enabled, log)
     if not enabled:
         if log:
-            log("INFO", "Force TCP выключен: правила QUIC удалены")
+            log("INFO", "Force TCP выключен: политика QUIC снята")
         return
 
-    found = 0
+    # Firefox не умеет QuicAllowed через реестр — для него правило брандмауэра.
     for name, candidates in _browser_paths().items():
+        if name in _POLICY_KEYS:
+            continue
         executable = next((path for path in candidates if Path(path).is_file()), None)
         if executable is None:
             continue
-        found += 1
         rule = f"{RULE_PREFIX}-{name}"
         code, output = _run(
             [
@@ -110,5 +178,3 @@ def apply(enabled: bool, log: Callable[[str, str], None] | None = None) -> None:
                 log("INFO", f"Force TCP: QUIC (UDP 443) заблокирован для {name}")
             else:
                 log("WARN", f"Force TCP: не удалось для {name}: {output[:140]}")
-    if log and found == 0:
-        log("WARN", "Force TCP: установленные браузеры не найдены")

@@ -129,6 +129,13 @@ class Controller(QObject):
             if detected:
                 self.config.zapret_version = detected
 
+        # YouTube WS вшивается в аргументы стратегии при разборе .bat.
+        # Применяем сохранённый режим ДО первого сканирования, иначе чужой
+        # или оставшийся utils/youtube_ws.enabled попадёт в команду, а
+        # приложение при этом покажет «режим отключён».
+        if root is not None:
+            service_lists.set_youtube_ws(root, self.config.settings.youtube_ws)
+
         self.rescan(announce=False)
         self._sync_autostart_state()
 
@@ -299,6 +306,7 @@ class Controller(QObject):
         self.current = None
         self.config.zapret_root = str(resolved)
         self.strategy_changed.emit("")
+        service_lists.set_youtube_ws(resolved, self.config.settings.youtube_ws)
         self.rescan()
         self._log("INFO", f"Папка zapret изменена: {resolved}")
         self._submit("setroot", self._job_set_root, dedupe=False)
@@ -358,6 +366,10 @@ class Controller(QObject):
             )
             if message:
                 self._log("INFO", message)
+            # Режим WS вшивается в аргументы стратегии при разборе .bat,
+            # поэтому без повторного сканирования настройка не применится
+            # до перезапуска приложения.
+            self.rescan(announce=False)
             self._cancel.clear()
             self._submit("switch", self._job_reconnect, dedupe=True)
         if {"log_level", "log_max_mb", "log_keep_days"} & set(changes):
@@ -1140,6 +1152,8 @@ class Controller(QObject):
         self.winws.stop_conflicting_service()
         self.winws.kill_all("запуск приложения")
         self._prepare_lists()
+        # Списки и режим YouTube WS могли измениться — пересобираем команды.
+        self.rescan(announce=False)
         self._prune_winws_logs()
         self._apply_force_tcp()
         self._job_check_conflicts()

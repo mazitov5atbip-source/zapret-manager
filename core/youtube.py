@@ -129,7 +129,9 @@ def check_download(timeout: float = 10.0) -> tuple[bool, int | None, str, int]:
                 continue
             return False, int((time.perf_counter() - started) * 1000), f"HTTP {exc.code}", 0
         except Exception as exc:  # noqa: BLE001
-            if attempt == 1 and isinstance(exc, (TimeoutError, ssl.SSLError)):
+            # Один повтор при сетевом сбое (в т.ч. WinError 10054 reset):
+            # одиночный сброс не должен помечать стратегию нерабочей.
+            if attempt == 1 and isinstance(exc, OSError):
                 time.sleep(0.4)
                 continue
             return (
