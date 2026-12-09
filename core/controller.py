@@ -932,7 +932,9 @@ class Controller(QObject):
     def _check_running(self) -> bool:
         return self.winws.is_running()
 
-    def _try_strategy(self, strategy: Strategy, full: bool = True) -> bool:
+    def _try_strategy(
+        self, strategy: Strategy, full: bool = True, accept_partial: bool = False
+    ) -> bool:
         """Запускает и проверяет стратегию. При успехе активирует её."""
         if self._stop.is_set() or self._cancel.is_set():
             return False
@@ -986,10 +988,15 @@ class Controller(QObject):
         )
         for failure in report.failures()[:4]:
             self._log("DEBUG", f"  {failure.name}: {failure.error or failure.status}")
-        if not ok:
+        if not ok and not accept_partial:
             self._log("DEBUG", self.winws.tail())
             self.winws.stop()
             return False
+        if not ok:
+            self._log(
+                "WARN",
+                f"{strategy.name}: запущена как лучшая частичная — {report.summary()}",
+            )
 
         self._activate(strategy, report)
         return True
@@ -1261,6 +1268,9 @@ class Controller(QObject):
                 if not fast.critical_ok:
                     self._record(strategy, fast, False)
                     self._log("WARN", f"  быстрая проверка не пройдена: {fast.summary()}")
+                    # Запоминаем как запасной вариант: если ни одна стратегия
+                    # не пройдёт полностью, запустим лучшую частичную.
+                    partial.append((strategy, fast))
                     continue
 
                 report = probes.check_targets(
@@ -1321,7 +1331,7 @@ class Controller(QObject):
                 "WARN", f"Полностью рабочих нет. Пробую лучшую частичную: {strategy.name}"
             )
             self.winws.kill_all("частичная стратегия")
-            if self._try_strategy(strategy, full=False):
+            if self._try_strategy(strategy, full=True, accept_partial=True):
                 self._set_status(
                     STATUS_ERROR,
                     f"Стратегия «{strategy.name}» работает не полностью",
@@ -1345,7 +1355,8 @@ class Controller(QObject):
         self._notify(
             "error",
             "Zapret Manager",
-            "Не удалось подобрать рабочую стратегию. Проверьте интернет и права администратора.",
+            "Не удалось подобрать рабочую стратегию. Проверьте интернет, "
+            "DNS (например, 1.1.1.1/8.8.8.8) и права администратора.",
         )
 
     def _job_switch(self, key: str) -> None:
