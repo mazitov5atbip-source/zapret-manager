@@ -41,7 +41,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import bcu, paths, telegram, updater
+from core import bcu, discord, paths, telegram, updater
 from core.applog import directory_size
 from core.controller import (
     STATUS_ACTIVE,
@@ -227,6 +227,30 @@ class MainWindow(QMainWindow):
         programs_layout = QVBoxLayout(programs_box)
         programs_layout.setContentsMargins(10, 12, 10, 10)
         programs_layout.setSpacing(8)
+        # Discord — первым, выше BCU.
+        self.discord_status_label = QLabel("Проверка…")
+        self.discord_status_label.setObjectName("footer")
+        self.discord_status_label.setWordWrap(True)
+        programs_layout.addWidget(self.discord_status_label)
+        self.discord_button = QPushButton("Установить Discord")
+        self.discord_button.setObjectName("primary")
+        self.discord_button.setToolTip(
+            "Официальный клиент Discord — установка в один клик"
+        )
+        programs_layout.addWidget(self.discord_button)
+        self.discord_progress = QProgressBar()
+        self.discord_progress.setFixedHeight(14)
+        self.discord_progress.setTextVisible(True)
+        self.discord_progress.setRange(0, 100)
+        self.discord_progress.hide()
+        programs_layout.addWidget(self.discord_progress)
+        self.discord_cancel_button = QPushButton("Отменить скачивание")
+        self.discord_cancel_button.hide()
+        programs_layout.addWidget(self.discord_cancel_button)
+        discord_separator = QFrame()
+        discord_separator.setFrameShape(QFrame.Shape.HLine)
+        discord_separator.setFrameShadow(QFrame.Shadow.Sunken)
+        programs_layout.addWidget(discord_separator)
         self.bcu_status_label = QLabel("Проверка…")
         self.bcu_status_label.setObjectName("footer")
         self.bcu_status_label.setWordWrap(True)
@@ -300,6 +324,7 @@ class MainWindow(QMainWindow):
         content.addWidget(sidebar)
         content.addWidget(right, 1)
         root_layout.addLayout(content, 1)
+        self._refresh_discord()
         self._refresh_bcu()
         self._refresh_sites_menu()
 
@@ -845,6 +870,8 @@ class MainWindow(QMainWindow):
         self.theme_combo.currentIndexChanged.connect(self._mark_settings_dirty)
         self.settings_apply_button.clicked.connect(self._apply_settings)
         self.settings_reset_button.clicked.connect(self._load_settings)
+        self.discord_button.clicked.connect(self._discord_action)
+        self.discord_cancel_button.clicked.connect(self.controller.cancel_download)
         self.bcu_button.clicked.connect(self._bcu_action)
         self.bcu_update_button.clicked.connect(self.controller.update_bcu)
         self.bcu_remove_button.clicked.connect(self._remove_bcu)
@@ -853,6 +880,7 @@ class MainWindow(QMainWindow):
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
+        self.controller.discord_changed.connect(self._on_discord_changed)
         self.controller.bcu_update_available.connect(self._on_bcu_update)
         self.controller.download_progress.connect(self._on_download_progress)
         self.controller.custom_sites_changed.connect(
@@ -1188,6 +1216,36 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Удаление сайта", result)
         self._refresh_sites_menu()
 
+    def _refresh_discord(self) -> None:
+        executable = discord.find_executable()
+        if executable is not None:
+            version = discord.installed_version()
+            title = "Discord установлен"
+            if version:
+                title += f" {version}"
+            self.discord_status_label.setText(title)
+            self.discord_button.setText("Открыть Discord")
+        else:
+            self.discord_status_label.setText(
+                "Не установлен. Скачается официальный установщик (~100 МБ)."
+            )
+            self.discord_button.setText("Установить Discord")
+        self.discord_button.setEnabled(True)
+
+    def _on_discord_changed(self, _installed: bool) -> None:
+        self._refresh_discord()
+
+    def _discord_action(self) -> None:
+        if discord.is_installed():
+            try:
+                discord.launch()
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "Discord", str(exc))
+            return
+        self.discord_button.setEnabled(False)
+        self.discord_button.setText("Скачивание…")
+        self.controller.install_discord()
+
     def _refresh_bcu(self) -> None:
         executable = bcu.find_executable()
         if executable is not None:
@@ -1224,22 +1282,31 @@ class MainWindow(QMainWindow):
     def _on_download_progress(self, data: object) -> None:
         if not isinstance(data, dict):
             return
-        if data.get("kind") != "bcu":
+        kind = data.get("kind")
+        if kind == "discord":
+            progress = self.discord_progress
+            cancel = self.discord_cancel_button
+            button = self.discord_button
+        elif kind == "bcu":
+            progress = self.bcu_progress
+            cancel = self.bcu_cancel_button
+            button = self.bcu_button
+        else:
             return
         if data.get("done"):
-            self.bcu_progress.hide()
-            self.bcu_cancel_button.hide()
-            self.bcu_button.setEnabled(True)
+            progress.hide()
+            cancel.hide()
+            button.setEnabled(True)
             return
         total = int(data.get("total") or 0)
         received = int(data.get("received") or 0)
         if total > 0:
-            self.bcu_progress.setRange(0, 100)
-            self.bcu_progress.setValue(min(100, int(received * 100 / total)))
+            progress.setRange(0, 100)
+            progress.setValue(min(100, int(received * 100 / total)))
         else:
-            self.bcu_progress.setRange(0, 0)
-        self.bcu_progress.show()
-        self.bcu_cancel_button.show()
+            progress.setRange(0, 0)
+        progress.show()
+        cancel.show()
 
     def _remove_bcu(self) -> None:
         answer = QMessageBox.question(
@@ -1254,6 +1321,9 @@ class MainWindow(QMainWindow):
 
     def _show_addon_catalog(self) -> None:
         lines = [
+            "Discord — официальный клиент, установка в один клик",
+            "  статус: " + ("установлен" if discord.is_installed() else "не установлен"),
+            "",
             "Bulk Crap Uninstaller — пакетное удаление программ",
             "  статус: " + ("установлен" if bcu.is_installed() else "не установлен"),
             "",

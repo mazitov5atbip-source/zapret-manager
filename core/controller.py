@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, diagnostics, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
+from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
 from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -74,6 +74,7 @@ class Controller(QObject):
     manager_update_available = pyqtSignal(object)
     bcu_changed = pyqtSignal(bool)
     bcu_update_available = pyqtSignal(object)
+    discord_changed = pyqtSignal(bool)
     download_progress = pyqtSignal(object)
     custom_sites_changed = pyqtSignal(object)
     site_status_changed = pyqtSignal(object)
@@ -525,6 +526,9 @@ class Controller(QObject):
     def update_bcu(self) -> None:
         self._submit("bcu-update", self._job_install_bcu, dedupe=True)
 
+    def install_discord(self) -> None:
+        self._submit("discord-install", self._job_install_discord, dedupe=True)
+
     def cancel_download(self) -> None:
         self._download_cancel.set()
         self._log("WARN", "Скачивание отменено пользователем")
@@ -602,6 +606,47 @@ class Controller(QObject):
         self._notify("info", "Zapret Manager", "Bulk Crap Uninstaller установлен")
         self.bcu_changed.emit(True)
         self.check_bcu_update()
+
+    def _job_install_discord(self) -> None:
+        if self._stop.is_set():
+            return
+        if discord.is_installed():
+            self._log("INFO", "Discord уже установлен")
+            self._notify("info", "Zapret Manager", "Discord уже установлен")
+            self.discord_changed.emit(True)
+            return
+        self._download_cancel.clear()
+        self._log("INFO", "Discord: подготовка установки…")
+        try:
+
+            def progress(received: int, total: int) -> None:
+                self.download_progress.emit(
+                    {
+                        "kind": "discord",
+                        "received": received,
+                        "total": total,
+                        "label": "Discord",
+                    }
+                )
+
+            discord.install(
+                self._log,
+                progress=progress,
+                should_cancel=self._download_cancel.is_set,
+            )
+        except Exception as exc:  # noqa: BLE001
+            cancelled = "отменено" in str(exc).lower()
+            self._log("WARN" if cancelled else "ERROR", f"Discord: {exc}")
+            if not cancelled:
+                self._notify("error", "Zapret Manager", f"Discord: {exc}")
+            self.download_progress.emit(
+                {"kind": "discord", "done": True, "cancelled": cancelled}
+            )
+            self.discord_changed.emit(discord.is_installed())
+            return
+        self.download_progress.emit({"kind": "discord", "done": True})
+        self._notify("info", "Zapret Manager", "Discord установлен")
+        self.discord_changed.emit(True)
 
     def export_diagnostics(self, destination: Path) -> None:
         self._submit(
