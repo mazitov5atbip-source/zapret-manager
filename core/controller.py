@@ -349,6 +349,16 @@ class Controller(QObject):
     def update_settings(self, **changes: Any) -> Settings:
         settings = self.config.update_settings(**changes)
         self._log("INFO", "Настройки сохранены")
+        if "excluded_sites" in changes:
+            allowed, blocked = service_lists.filter_excluded_sites(
+                self.config.settings.excluded_sites
+            )
+            if blocked:
+                settings = self.config.update_settings(excluded_sites=allowed)
+                self._log(
+                    "WARN",
+                    "Нельзя исключать из обхода: " + ", ".join(blocked),
+                )
         if {"ipset_mode", "extra_services"} & set(changes):
             self._submit("lists", self._prepare_lists, dedupe=True)
         if "rutracker" in changes and self.root is not None:
@@ -397,6 +407,11 @@ class Controller(QObject):
         bypass = list(self.config.settings.custom_sites)
         excluded = list(self.config.settings.excluded_sites)
         if mode == "exclude":
+            if service_lists.is_core_service_domain(domain):
+                return False, (
+                    f"Нельзя исключить {domain}: YouTube и Discord — основные "
+                    "сервисы обхода."
+                )
             if domain in excluded:
                 return False, f"Домен уже исключён: {domain}"
             if domain in bypass:
@@ -1085,6 +1100,21 @@ class Controller(QObject):
         message = service_lists.set_ipset_mode(self.root, settings.ipset_mode)
         if message:
             self._log("INFO", message)
+        # Основные сервисы (YouTube/Discord) нельзя исключать из обхода.
+        allowed, blocked = service_lists.filter_excluded_sites(
+            settings.excluded_sites
+        )
+        if blocked:
+            self.config.update_settings(excluded_sites=allowed)
+            self._log(
+                "WARN",
+                "Убраны из исключений основные сервисы: " + ", ".join(blocked),
+            )
+        message = service_lists.strip_core_exclusions(self.root)
+        if message:
+            self._log("WARN", message)
+        for message in service_lists.ensure_required_domains(self.root):
+            self._log("INFO", message)
 
     def _apply_force_tcp(self) -> None:
         browsers = quic_block.detect_browsers()
@@ -1206,6 +1236,8 @@ class Controller(QObject):
         self._prepare_lists()
         # Списки и режим YouTube WS могли измениться — пересобираем команды.
         self.rescan(announce=False)
+        for warning in service_lists.build_warnings(self.root):
+            self._log("WARN", warning)
         self._prune_winws_logs()
         self._apply_force_tcp()
         self._job_check_conflicts()

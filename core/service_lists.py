@@ -58,6 +58,162 @@ SERVICE_DOMAINS: tuple[str, ...] = (
     "instagramstatic-a.akamaihd.net",
 )
 
+# Основные сервисы, которые нельзя исключать из обхода: иначе YouTube/Discord
+# перестают открываться при любых стратегиях.
+CORE_SERVICE_DOMAINS: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "ytimg.com",
+    "youtubei.googleapis.com",
+    "youtube-nocookie.com",
+    "youtubekids.com",
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.media",
+    "discordcdn.com",
+    "discordstatus.com",
+)
+
+# Обязательные домены в основных списках стратегий (list-google.txt / list-general.txt).
+REQUIRED_GOOGLE_DOMAINS: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+    "googlevideo.com",
+    "ytimg.com",
+    "youtubei.googleapis.com",
+    "youtube-nocookie.com",
+    "youtubekids.com",
+    "youtube.googleapis.com",
+    "youtubeembeddedplayer.googleapis.com",
+    "youtube-ui.l.google.com",
+    "wide-youtube.l.google.com",
+    "yt-video-upload.l.google.com",
+    "ytimg.l.google.com",
+    "yt3.ggpht.com",
+    "yt4.ggpht.com",
+    "jnn-pa.googleapis.com",
+)
+REQUIRED_GENERAL_DOMAINS: tuple[str, ...] = (
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.media",
+    "discordcdn.com",
+    "discordattachments.com",
+    "discordstatus.com",
+)
+
+
+def is_core_service_domain(domain: str) -> bool:
+    """True, если домен относится к YouTube/Discord (его нельзя исключать)."""
+    value = str(domain or "").strip().lower().lstrip("^!").rstrip(".")
+    if not value:
+        return False
+    for core in CORE_SERVICE_DOMAINS:
+        if value == core or value.endswith("." + core):
+            return True
+    return False
+
+
+def filter_excluded_sites(
+    sites: list[str] | tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    """Делит список исключений на (допустимые, запрещённые основные сервисы)."""
+    allowed: list[str] = []
+    blocked: list[str] = []
+    for item in sites:
+        domain = normalize_site(item) or str(item or "").strip().lower()
+        if not domain:
+            continue
+        if is_core_service_domain(domain):
+            blocked.append(domain)
+        elif domain not in allowed:
+            allowed.append(domain)
+    return allowed, blocked
+
+
+def _append_missing_domains(
+    path: Path, domains: tuple[str, ...]
+) -> tuple[int, list[str]]:
+    """Дописывает отсутствующие домены в hostlist-файл. Возвращает (добавлено, список)."""
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
+    except OSError:
+        text = ""
+    existing = {line.strip().lower() for line in text.splitlines()}
+    missing = [domain for domain in domains if domain.lower() not in existing]
+    if not missing:
+        return 0, []
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "" if not text.strip() or text.endswith("\n") else "\n"
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(prefix + "\n".join(missing) + "\n")
+    return len(missing), missing
+
+
+def ensure_required_domains(root: Path) -> list[str]:
+    """Проверяет, что в list-google.txt и list-general.txt есть YouTube и Discord."""
+    lists_dir = root / "lists"
+    messages: list[str] = []
+    for filename, domains, label in (
+        ("list-google.txt", REQUIRED_GOOGLE_DOMAINS, "YouTube"),
+        ("list-general.txt", REQUIRED_GENERAL_DOMAINS, "Discord"),
+    ):
+        count, missing = _append_missing_domains(lists_dir / filename, domains)
+        if count:
+            messages.append(
+                f"Список {filename}: добавлено {count} обязательных доменов {label} "
+                f"({', '.join(missing[:4])}{'…' if len(missing) > 4 else ''})"
+            )
+    return messages
+
+
+def strip_core_exclusions(root: Path) -> str | None:
+    """Убирает YouTube/Discord из list-exclude-user.txt, если они там оказались."""
+    path = root / "lists" / "list-exclude-user.txt"
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    kept: list[str] = []
+    removed: list[str] = []
+    for line in text.splitlines():
+        value = line.strip().lower().lstrip("^!")
+        if value and not value.startswith("#") and is_core_service_domain(value):
+            removed.append(value)
+            continue
+        kept.append(line)
+    if not removed:
+        return None
+    try:
+        path.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8", newline="\n")
+    except OSError as exc:
+        return f"Не удалось убрать основные сервисы из list-exclude-user.txt: {exc}"
+    return (
+        "Из list-exclude-user.txt убраны основные сервисы (нельзя исключать из обхода): "
+        + ", ".join(dict.fromkeys(removed))
+    )
+
+
+def build_warnings(root: Path) -> list[str]:
+    """Предупреждения о проблемах сборки zapret (заглушка ipset, нет winws)."""
+    warnings: list[str] = []
+    backup = root / "lists" / "ipset-all.txt.backup"
+    if ipset_state(root) == "none" and not backup.is_file():
+        warnings.append(
+            "IPSet-список — заглушка, а ipset-all.txt.backup не найден: "
+            "IP-профили не работают. Обновите списки в оригинальном zapret."
+        )
+    if not (root / "bin" / "winws2.exe").is_file() and not (root / "bin" / "winws.exe").is_file():
+        warnings.append("В папке zapret нет bin\\winws2.exe или bin\\winws.exe.")
+    return warnings
+
 
 def ensure_service_domains(root: Path, domains: tuple[str, ...] = SERVICE_DOMAINS) -> str | None:
     """Один раз добавляет домены сервисов в list-general-user.txt.
@@ -252,17 +408,24 @@ def set_excluded_sites(
     """Пишет сайты, которые нужно исключить из обхода, в list-exclude-user.txt."""
     path = root / "lists" / "list-exclude-user.txt"
     normalized: list[str] = []
+    blocked: list[str] = []
     seen: set[str] = set()
     for item in sites:
         domain = normalize_site(item)
-        if domain and domain not in seen:
-            seen.add(domain)
-            normalized.append(domain)
+        if not domain or domain in seen:
+            continue
+        if is_core_service_domain(domain):
+            blocked.append(domain)
+            continue
+        seen.add(domain)
+        normalized.append(domain)
     try:
         text = path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
         lines = text.splitlines()
         has_block = EXCLUDED_START in lines and EXCLUDED_END in lines
         if not normalized and not has_block:
+            if blocked:
+                return "Нельзя исключать из обхода: " + ", ".join(blocked)
             return None
         cleaned: list[str] = []
         in_block = False
@@ -276,6 +439,16 @@ def set_excluded_sites(
                 continue
             if not in_block:
                 cleaned.append(line)
+        # На случай, если основные сервисы попали в файл в обход блока приложения.
+        cleaned = [
+            line
+            for line in cleaned
+            if not (
+                line.strip()
+                and not line.strip().startswith("#")
+                and is_core_service_domain(line.strip())
+            )
+        ]
         if normalized:
             while cleaned and not cleaned[-1].strip():
                 cleaned.pop()
@@ -284,15 +457,22 @@ def set_excluded_sites(
             cleaned.append(EXCLUDED_END)
         path.parent.mkdir(parents=True, exist_ok=True)
         new_text = "\n".join(cleaned).rstrip() + "\n"
+        note = (
+            "; нельзя исключать из обхода: " + ", ".join(blocked)
+            if blocked
+            else ""
+        )
         if new_text == text:
+            if blocked:
+                return "Нельзя исключать из обхода: " + ", ".join(blocked)
             return None
         path.write_text(new_text, encoding="utf-8", newline="\n")
         if normalized:
             return (
                 "Исключённые сайты: обновлён list-exclude-user.txt "
-                f"({len(normalized)})"
+                f"({len(normalized)}){note}"
             )
-        return "Исключённые сайты: удалены из list-exclude-user.txt"
+        return "Исключённые сайты: удалены из list-exclude-user.txt" + note
     except OSError as exc:
         return f"Исключённые сайты: не удалось обновить list-exclude-user.txt: {exc}"
 
