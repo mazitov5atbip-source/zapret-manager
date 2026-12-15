@@ -287,6 +287,27 @@ class MainWindow(QMainWindow):
         self.addon_more.setToolTip("Здесь будут появляться новые программы")
         programs_layout.addWidget(self.addon_more)
         side.addWidget(programs_box)
+        youtube_proxy_box = QGroupBox("YouTube через WARP")
+        youtube_proxy_layout = QVBoxLayout(youtube_proxy_box)
+        youtube_proxy_layout.setContentsMargins(10, 12, 10, 10)
+        youtube_proxy_layout.setSpacing(8)
+        self.youtube_proxy_status = QLabel("Проверка…")
+        self.youtube_proxy_status.setObjectName("footer")
+        self.youtube_proxy_status.setWordWrap(True)
+        youtube_proxy_layout.addWidget(self.youtube_proxy_status)
+        self.youtube_proxy_check = QCheckBox("YouTube через WARP (резерв)")
+        self.youtube_proxy_check.setToolTip(
+            "Только YouTube-домены идут через Cloudflare WARP (локальный SOCKS5), "
+            "остальное — напрямую. Нужен установленный клиент Cloudflare WARP. "
+            "Бесплатный WARP обычно тянет до 720p."
+        )
+        youtube_proxy_layout.addWidget(self.youtube_proxy_check)
+        self.youtube_proxy_install_button = QPushButton("Установить WARP…")
+        self.youtube_proxy_install_button.setToolTip(
+            "Открыть страницу загрузки Cloudflare WARP"
+        )
+        youtube_proxy_layout.addWidget(self.youtube_proxy_install_button)
+        side.addWidget(youtube_proxy_box)
         side.addStretch(1)
 
         right = QWidget()
@@ -324,6 +345,7 @@ class MainWindow(QMainWindow):
         content.addWidget(sidebar)
         content.addWidget(right, 1)
         root_layout.addLayout(content, 1)
+        self._refresh_youtube_proxy(self.controller.youtube_proxy_status)
         self._refresh_discord()
         self._refresh_bcu()
         self._refresh_sites_menu()
@@ -877,10 +899,13 @@ class MainWindow(QMainWindow):
         self.bcu_remove_button.clicked.connect(self._remove_bcu)
         self.bcu_cancel_button.clicked.connect(self.controller.cancel_download)
         self.addon_catalog_button.clicked.connect(self._show_addon_catalog)
+        self.youtube_proxy_check.toggled.connect(self._on_youtube_proxy_toggled)
+        self.youtube_proxy_install_button.clicked.connect(self._open_warp_page)
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
         self.controller.discord_changed.connect(self._on_discord_changed)
+        self.controller.youtube_proxy_changed.connect(self._on_youtube_proxy_changed)
         self.controller.bcu_update_available.connect(self._on_bcu_update)
         self.controller.download_progress.connect(self._on_download_progress)
         self.controller.custom_sites_changed.connect(
@@ -1215,6 +1240,48 @@ class MainWindow(QMainWindow):
         if not removed:
             QMessageBox.warning(self, "Удаление сайта", result)
         self._refresh_sites_menu()
+
+    def _refresh_youtube_proxy(self, status: object = None) -> None:
+        data = (
+            status
+            if isinstance(status, dict)
+            else self.controller.youtube_proxy_status
+        )
+        available = bool(data.get("available"))
+        enabled = bool(data.get("enabled"))
+        proxy_ok = bool(data.get("proxy_ok"))
+        port = data.get("port") or ""
+        message = str(data.get("message") or "")
+        if not available:
+            text = (
+                "Cloudflare WARP не установлен. Установите официальный клиент WARP "
+                "и один раз подключитесь, затем включите резерв."
+            )
+        elif enabled and proxy_ok:
+            text = (
+                f"YouTube идёт через WARP (SOCKS5 127.0.0.1:{port}). "
+                "Остальное — напрямую."
+            )
+        elif enabled:
+            text = "WARP включён, но прокси не отвечает — YouTube идёт напрямую."
+        else:
+            text = "Выключено. YouTube идёт напрямую через zapret."
+        if message:
+            text += f"\n{message}"
+        self.youtube_proxy_status.setText(text)
+        self.youtube_proxy_check.blockSignals(True)
+        self.youtube_proxy_check.setChecked(enabled)
+        self.youtube_proxy_check.blockSignals(False)
+        self.youtube_proxy_install_button.setVisible(not available)
+
+    def _on_youtube_proxy_changed(self, status: object) -> None:
+        self._refresh_youtube_proxy(status)
+
+    def _on_youtube_proxy_toggled(self, checked: bool) -> None:
+        self.controller.set_youtube_proxy(bool(checked))
+
+    def _open_warp_page(self) -> None:
+        QDesktopServices.openUrl(QUrl("https://one.one.one.one/"))
 
     def _refresh_discord(self) -> None:
         executable = discord.find_executable()

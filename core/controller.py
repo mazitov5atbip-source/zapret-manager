@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater
+from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
 from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -75,6 +75,7 @@ class Controller(QObject):
     bcu_changed = pyqtSignal(bool)
     bcu_update_available = pyqtSignal(object)
     discord_changed = pyqtSignal(bool)
+    youtube_proxy_changed = pyqtSignal(object)
     download_progress = pyqtSignal(object)
     custom_sites_changed = pyqtSignal(object)
     site_status_changed = pyqtSignal(object)
@@ -116,6 +117,11 @@ class Controller(QObject):
         self.site_status: dict[str, dict[str, Any]] = {}
         self._download_cancel = threading.Event()
         self.bcu_update_tag = ""
+        self.youtube_proxy_status: dict[str, Any] = youtube_proxy.status()
+        self._last_youtube_proxy_check = 0.0
+        self._youtube_proxy_fail_streak = 0
+        self._youtube_proxy_last_try = 0.0
+        self._youtube_proxy_was_active = False
         self._last_benchmark_ok: bool | None = None
         self._game_server_ok: bool | None = None
         self._conflict_seen: set[str] = set()
@@ -237,6 +243,11 @@ class Controller(QObject):
             self.winws.kill_all("выход из приложения")
             # Снимаем правила QUIC, чтобы они не остались после закрытия.
             quic_block.apply(False, None)
+            # Снимаем PAC-политику YouTube WARP и возвращаем WARP в исходный режим.
+            try:
+                youtube_proxy.deactivate(None)
+            except Exception:  # noqa: BLE001
+                pass
         finally:
             self.logger.close()
 
@@ -662,6 +673,99 @@ class Controller(QObject):
         self.download_progress.emit({"kind": "discord", "done": True})
         self._notify("info", "Zapret Manager", "Discord установлен")
         self.discord_changed.emit(True)
+
+    # ------------------------------------------------------------ YouTube WARP
+    def set_youtube_proxy(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.config.update_settings(youtube_proxy_enabled=enabled)
+        self._submit(
+            "youtube-proxy",
+            lambda: self._job_apply_youtube_proxy(enabled),
+            dedupe=False,
+        )
+
+    def _job_apply_youtube_proxy(self, enabled: bool, notify: bool = True) -> None:
+        if self._stop.is_set():
+            return
+        if enabled:
+            result = youtube_proxy.activate(log=self._log)
+            ok = bool(result.get("ok"))
+            message = str(result.get("message") or "")
+            if ok:
+                if notify or not self._youtube_proxy_was_active:
+                    self._log("INFO", "YouTube через WARP: " + message)
+                if notify:
+                    self._notify(
+                        "info",
+                        "Zapret Manager",
+                        "YouTube идёт через Cloudflare WARP. Перезапустите браузер.",
+                    )
+                self._youtube_proxy_was_active = True
+                self._youtube_proxy_fail_streak = 0
+            else:
+                self._log(
+                    "WARN" if notify else "DEBUG", "YouTube через WARP: " + message
+                )
+                if notify:
+                    if result.get("available") is False:
+                        self._notify(
+                            "warning",
+                            "Zapret Manager",
+                            "Cloudflare WARP не установлен. Установите официальный "
+                            "клиент Cloudflare WARP и повторите.",
+                        )
+                    else:
+                        self._notify(
+                            "warning",
+                            "Zapret Manager",
+                            "WARP недоступен — YouTube идёт напрямую.",
+                        )
+                self._youtube_proxy_was_active = False
+            self.youtube_proxy_status = youtube_proxy.status()
+            self.youtube_proxy_status["message"] = message
+            self.youtube_proxy_changed.emit(self.youtube_proxy_status)
+            return
+
+        youtube_proxy.deactivate(self._log)
+        self._youtube_proxy_was_active = False
+        self._youtube_proxy_fail_streak = 0
+        self.youtube_proxy_status = youtube_proxy.status()
+        self.youtube_proxy_status["message"] = "Выключено"
+        self._log("INFO", "YouTube через WARP выключен")
+        self.youtube_proxy_changed.emit(self.youtube_proxy_status)
+
+    def _job_check_youtube_proxy(self) -> None:
+        if self._stop.is_set():
+            return
+        if not self.config.settings.youtube_proxy_enabled:
+            return
+        if youtube_proxy.is_active():
+            if youtube_proxy.probe(timeout=6.0):
+                self._youtube_proxy_fail_streak = 0
+                return
+            self._youtube_proxy_fail_streak += 1
+            if self._youtube_proxy_fail_streak < 2:
+                return
+            self._youtube_proxy_fail_streak = 0
+            youtube_proxy.deactivate(self._log)
+            self._youtube_proxy_was_active = False
+            self._log("WARN", "WARP-прокси не отвечает — YouTube переключён напрямую")
+            self._notify(
+                "warning",
+                "Zapret Manager",
+                "WARP не отвечает — YouTube идёт напрямую.",
+            )
+            self.youtube_proxy_status = youtube_proxy.status()
+            self.youtube_proxy_status["message"] = "WARP не отвечает — YouTube напрямую"
+            self.youtube_proxy_changed.emit(self.youtube_proxy_status)
+            return
+        if not youtube_proxy.is_installed():
+            return
+        now = time.monotonic()
+        if now - self._youtube_proxy_last_try < 180:
+            return
+        self._youtube_proxy_last_try = now
+        self._job_apply_youtube_proxy(True, notify=False)
 
     def export_diagnostics(self, destination: Path) -> None:
         self._submit(
@@ -1239,6 +1343,13 @@ class Controller(QObject):
         for warning in service_lists.build_warnings(self.root):
             self._log("WARN", warning)
         self._prune_winws_logs()
+        youtube_proxy.cleanup_stale(self._log)
+        if self.config.settings.youtube_proxy_enabled:
+            self._submit(
+                "youtube-proxy",
+                lambda: self._job_apply_youtube_proxy(True, notify=False),
+                dedupe=True,
+            )
         self._apply_force_tcp()
         self._job_check_conflicts()
         self._job_check_game_server()
@@ -1761,6 +1872,13 @@ class Controller(QObject):
         while not self._stop.wait(2.0):
             if self._stop.is_set():
                 break
+            proxy_now = time.monotonic()
+            if (
+                self.config.settings.youtube_proxy_enabled
+                and proxy_now - self._last_youtube_proxy_check >= 60
+            ):
+                self._last_youtube_proxy_check = proxy_now
+                self._submit("youtube-proxy-check", self._job_check_youtube_proxy)
             if self.root is None or not self.strategies:
                 continue
             settings = self.config.settings

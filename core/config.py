@@ -48,6 +48,8 @@ class Settings:
     auto_rollback: bool = True
     # Режим YouTube WS: auto/disabled/ws-fake/ws-disorder/ws-disorder2.
     youtube_ws: str = "auto"
+    # Проксировать только YouTube-домены через Cloudflare WARP (warp-cli, proxy).
+    youtube_proxy_enabled: bool = False
     # Уведомления: только ошибки / не беспокоить в полноэкранном режиме.
     notify_errors_only: bool = False
     notify_fullscreen: bool = True
