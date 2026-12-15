@@ -287,7 +287,7 @@ class MainWindow(QMainWindow):
         self.addon_more.setToolTip("Здесь будут появляться новые программы")
         programs_layout.addWidget(self.addon_more)
         side.addWidget(programs_box)
-        youtube_proxy_box = QGroupBox("YouTube через WARP")
+        youtube_proxy_box = QGroupBox("YouTube через WARP (usque)")
         youtube_proxy_layout = QVBoxLayout(youtube_proxy_box)
         youtube_proxy_layout.setContentsMargins(10, 12, 10, 10)
         youtube_proxy_layout.setSpacing(8)
@@ -297,16 +297,12 @@ class MainWindow(QMainWindow):
         youtube_proxy_layout.addWidget(self.youtube_proxy_status)
         self.youtube_proxy_check = QCheckBox("YouTube через WARP (резерв)")
         self.youtube_proxy_check.setToolTip(
-            "Только YouTube-домены идут через Cloudflare WARP (локальный SOCKS5), "
-            "остальное — напрямую. Нужен установленный клиент Cloudflare WARP. "
+            "Встроенный открытый клиент usque (MIT): только YouTube-домены идут "
+            "через бесплатный Cloudflare WARP (локальный SOCKS5), остальное — "
+            "напрямую. При первом включении регистрируется WARP-профиль. "
             "Бесплатный WARP обычно тянет до 720p."
         )
         youtube_proxy_layout.addWidget(self.youtube_proxy_check)
-        self.youtube_proxy_install_button = QPushButton("Установить WARP…")
-        self.youtube_proxy_install_button.setToolTip(
-            "Открыть страницу загрузки Cloudflare WARP"
-        )
-        youtube_proxy_layout.addWidget(self.youtube_proxy_install_button)
         side.addWidget(youtube_proxy_box)
         side.addStretch(1)
 
@@ -900,7 +896,6 @@ class MainWindow(QMainWindow):
         self.bcu_cancel_button.clicked.connect(self.controller.cancel_download)
         self.addon_catalog_button.clicked.connect(self._show_addon_catalog)
         self.youtube_proxy_check.toggled.connect(self._on_youtube_proxy_toggled)
-        self.youtube_proxy_install_button.clicked.connect(self._open_warp_page)
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
@@ -1254,12 +1249,14 @@ class MainWindow(QMainWindow):
         message = str(data.get("message") or "")
         if not available:
             text = (
-                "Cloudflare WARP не установлен. Установите официальный клиент WARP "
-                "и один раз подключитесь, затем включите резерв."
+                "Встроенный WARP-клиент usque не найден. "
+                "Переустановите Zapret Manager."
             )
         elif enabled and proxy_ok:
+            transport = str(data.get("transport") or "").upper()
+            label = f" ({transport})" if transport else ""
             text = (
-                f"YouTube идёт через WARP (SOCKS5 127.0.0.1:{port}). "
+                f"YouTube идёт через WARP{label} — SOCKS5 127.0.0.1:{port}. "
                 "Остальное — напрямую."
             )
         elif enabled:
@@ -1272,16 +1269,33 @@ class MainWindow(QMainWindow):
         self.youtube_proxy_check.blockSignals(True)
         self.youtube_proxy_check.setChecked(enabled)
         self.youtube_proxy_check.blockSignals(False)
-        self.youtube_proxy_install_button.setVisible(not available)
 
     def _on_youtube_proxy_changed(self, status: object) -> None:
         self._refresh_youtube_proxy(status)
 
     def _on_youtube_proxy_toggled(self, checked: bool) -> None:
+        if checked and not self.controller.config.settings.youtube_proxy_notice_accepted:
+            answer = QMessageBox.question(
+                self,
+                "YouTube через WARP",
+                "Включить резерв YouTube через Cloudflare WARP?\n\n"
+                "Используется встроенный открытый клиент usque (MIT). Только "
+                "YouTube-домены пойдут через бесплатный WARP (локальный SOCKS5), "
+                "остальное — напрямую. При первом включении будет зарегистрирован "
+                "бесплатный WARP-профиль и приняты условия Cloudflare. Скорость "
+                "бесплатного WARP обычно до 720p.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.youtube_proxy_check.blockSignals(True)
+                self.youtube_proxy_check.setChecked(False)
+                self.youtube_proxy_check.blockSignals(False)
+                return
+            self.controller.config.update_settings(
+                youtube_proxy_notice_accepted=True
+            )
         self.controller.set_youtube_proxy(bool(checked))
-
-    def _open_warp_page(self) -> None:
-        QDesktopServices.openUrl(QUrl("https://one.one.one.one/"))
 
     def _refresh_discord(self) -> None:
         executable = discord.find_executable()

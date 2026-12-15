@@ -46,3 +46,10 @@ def test_status_keys() -> None:
     for key in ("available", "enabled", "port", "proxy_ok", "pac_url", "message"):
         assert key in data
     assert isinstance(data["enabled"], bool)
+
+
+def test_usque_is_bundled() -> None:
+    path = youtube_proxy.find_usque()
+    assert path is not None
+    assert path.name.lower() == "usque.exe"
+    assert path.is_file()

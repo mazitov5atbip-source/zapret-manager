@@ -14,12 +14,17 @@ seven_zip_datas = [
     ("assets/7z/7z.dll", "assets/7z"),
     ("assets/7z/License.txt", "assets/7z"),
 ]
+warp_datas = [
+    ("assets/warp/usque.exe", "assets/warp"),
+    ("assets/warp/usque-LICENSE.md", "assets/warp"),
+    ("assets/warp/VERSION.txt", "assets/warp"),
+]
 
 a = Analysis(
     ["app.py"],
     pathex=[str(ROOT)],
     binaries=yt_binaries,
-    datas=yt_datas + seven_zip_datas,
+    datas=yt_datas + seven_zip_datas + warp_datas,
     hiddenimports=yt_hiddenimports,
     hookspath=[],
     hooksconfig={},

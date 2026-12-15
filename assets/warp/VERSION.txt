@@ -1,0 +1,6 @@
+﻿usque v5.0.0 (Windows amd64)
+Source: https://github.com/Diniboy1123/usque
+Release: https://github.com/Diniboy1123/usque/releases/tag/v5.0.0
+License: MIT (see usque-LICENSE.md)
+SHA256: 
+E4E2DAD55DA5527B40A726D7BAA22684CEB389F25AD25A1987052B04703E59FF

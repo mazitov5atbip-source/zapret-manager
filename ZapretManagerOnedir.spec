@@ -12,12 +12,17 @@ ICON = ROOT / "assets" / "app.ico"
 VERSION_FILE = ROOT / "version_info.txt"
 
 yt_datas, yt_binaries, yt_hiddenimports = collect_all("yt_dlp")
+warp_datas = [
+    ("assets/warp/usque.exe", "assets/warp"),
+    ("assets/warp/usque-LICENSE.md", "assets/warp"),
+    ("assets/warp/VERSION.txt", "assets/warp"),
+]
 
 a = Analysis(
     ["app.py"],
     pathex=[str(ROOT)],
     binaries=yt_binaries,
-    datas=yt_datas,
+    datas=yt_datas + warp_datas,
     hiddenimports=yt_hiddenimports,
     hookspath=[],
     hooksconfig={},

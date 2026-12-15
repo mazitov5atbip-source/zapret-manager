@@ -1,25 +1,29 @@
-"""YouTube через Cloudflare WARP (warp-cli, режим proxy).
+"""YouTube через встроенный открытый клиент usque (Cloudflare WARP, SOCKS5).
 
-Только YouTube/Google-домены направляются в локальный SOCKS5 WARP через
+Только YouTube/Google-домены направляются в локальный SOCKS5 usque через
 PAC-файл и политику браузеров; остальной трафик идёт напрямую.
+usque (MIT) лежит в assets/warp/usque.exe и при первом включении
+регистрирует бесплатный WARP-профиль.
 """
 
 from __future__ import annotations
 
 import http.server
 import json
-import os
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 CREATE_NO_WINDOW = 0x08000000
 DEFAULT_PORT = 40000
+REGISTER_RETRY_SECONDS = 300.0
 
 # Домены, которые идут через WARP-прокси.
 YOUTUBE_DOMAINS: tuple[str, ...] = (
@@ -41,12 +45,6 @@ YOUTUBE_DOMAINS: tuple[str, ...] = (
     "yt3.googleusercontent.com",
 )
 
-WARP_CLI_CANDIDATES: tuple[str, ...] = (
-    r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
-    r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
-    r"C:\Program Files\Cloudflare\WARP\warp-cli.exe",
-)
-
 # Ключи политик Chromium-браузеров (тот же набор, что у Force TCP).
 _POLICY_KEYS: dict[str, str] = {
     "Chrome": r"SOFTWARE\Policies\Google\Chrome",
@@ -62,8 +60,11 @@ _enabled = False
 _port = DEFAULT_PORT
 _pac_server: "PacServer | None" = None
 _pac_url = ""
-_previous_connected = False
-_warp_touched = False
+_proc: subprocess.Popen[bytes] | None = None
+_socks_handle: Any = None
+_transport = ""
+_register_failed_at = 0.0
+_register_error = ""
 
 Log = Callable[[str, str], None] | None
 
@@ -76,7 +77,7 @@ class ProxyError(RuntimeError):
 
 
 def build_pac(port: int = DEFAULT_PORT) -> str:
-    """PAC: YouTube-домены → SOCKS5 WARP, остальное — DIRECT."""
+    """PAC: YouTube-домены → SOCKS5, остальное — DIRECT."""
     domains = ", ".join(f'"{domain}"' for domain in YOUTUBE_DOMAINS)
     return (
         "function FindProxyForURL(url, host) {\n"
@@ -166,32 +167,83 @@ class PacServer:
                 pass
 
 
-# --------------------------------------------------------------- WARP client
+# ------------------------------------------------------------- usque client
 
 
-def find_warp_cli() -> Path | None:
-    for candidate in WARP_CLI_CANDIDATES:
-        path = Path(candidate)
-        if path.is_file():
-            return path
-    found = shutil.which("warp-cli")
-    return Path(found) if found else None
+def find_usque() -> Path | None:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.append(Path(meipass) / "assets" / "warp" / "usque.exe")
+    from . import paths
+
+    candidates.append(paths.app_dir() / "assets" / "warp" / "usque.exe")
+    candidates.append(paths.data_dir() / "tools" / "usque" / "usque.exe")
+    found = shutil.which("usque")
+    if found:
+        candidates.append(Path(found))
+    return next((path for path in candidates if path.is_file()), None)
 
 
 def is_installed() -> bool:
-    return find_warp_cli() is not None
+    return find_usque() is not None
 
 
-def _run_warp(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
-    cli = find_warp_cli()
-    if cli is None:
-        return 127, "warp-cli не найден"
+def _config_path() -> Path:
+    from . import paths
+
+    return paths.data_dir() / "warp" / "usque-config.json"
+
+
+def _state_path() -> Path:
+    from . import paths
+
+    return paths.data_dir() / "youtube_proxy_state.json"
+
+
+def _usque_log_path() -> Path:
+    from . import paths
+
+    return paths.logs_dir() / "usque.log"
+
+
+def _load_state() -> dict[str, Any]:
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_state(state: dict[str, Any]) -> None:
+    try:
+        path = _state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _clear_state() -> None:
+    try:
+        path = _state_path()
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _run_usque(args: list[str], timeout: float = 90.0) -> tuple[int, str]:
+    exe = find_usque()
+    if exe is None:
+        return 127, "usque.exe не найден"
     try:
         completed = subprocess.run(
-            [str(cli), *args],
+            [str(exe), *args],
             capture_output=True,
             timeout=timeout,
             creationflags=CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL,
         )
         output = ((completed.stdout or b"") + (completed.stderr or b"")).decode(
             "utf-8", errors="replace"
@@ -201,59 +253,157 @@ def _run_warp(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
         return -1, str(exc)
 
 
-def _run_warp_tos(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
-    code, output = _run_warp(args, timeout=timeout)
-    if code != 0 and "accept" in output.lower() and "terms" in output.lower():
-        code, output = _run_warp(["--accept-tos", *args], timeout=timeout)
-    return code, output
+def ensure_registered(log: Log = None) -> tuple[bool, str]:
+    """Регистрирует бесплатный WARP-профиль usque (один раз)."""
+    global _register_failed_at, _register_error
+
+    config = _config_path()
+    if config.is_file() and config.stat().st_size > 100:
+        return True, "профиль WARP уже зарегистрирован"
+
+    now = time.monotonic()
+    if _register_failed_at and now - _register_failed_at < REGISTER_RETRY_SECONDS:
+        return False, _register_error or "регистрация WARP не удалась ранее"
+
+    if log:
+        log("INFO", "usque: регистрация бесплатного профиля Cloudflare WARP…")
+    try:
+        config.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    code, output = _run_usque(
+        ["-c", str(config), "register", "-a", "-n", "zapret-manager"],
+        timeout=90.0,
+    )
+    if config.is_file() and config.stat().st_size > 100:
+        _register_failed_at = 0.0
+        _register_error = ""
+        if log:
+            log("INFO", "usque: WARP-профиль зарегистрирован")
+        return True, "профиль WARP зарегистрирован"
+
+    lower = output.lower()
+    if "rate" in lower or "429" in lower or "too many" in lower:
+        message = "Cloudflare ограничил регистрацию WARP (rate limit) — повторите позже"
+    elif (
+        "timeout" in lower
+        or "deadline" in lower
+        or "no such host" in lower
+        or "connection" in lower
+        or "network" in lower
+    ):
+        message = "нет связи с Cloudflare WARP для регистрации — проверьте интернет"
+    else:
+        tail = output.splitlines()[-1][:160] if output else f"код {code}"
+        message = f"не удалось зарегистрировать WARP: {tail}"
+    _register_failed_at = time.monotonic()
+    _register_error = message
+    return False, message
 
 
-def warp_status_text() -> str:
-    code, output = _run_warp(["status"])
-    return output if code == 0 else f"{output}".strip()
+def _pid_is_usque(pid: int) -> bool:
+    try:
+        listed = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        text = (listed.stdout or b"").decode("utf-8", errors="replace").lower()
+        return "usque.exe" in text
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
-def _status_connected(status: str) -> bool:
-    lower = status.lower()
-    return "connected" in lower and "disconnected" not in lower and "connecting" not in lower
-
-
-def _status_problem(status: str) -> str:
-    lower = status.lower()
-    if "registration missing" in lower or "not registered" in lower:
-        return "WARP не зарегистрирован. Запустите Cloudflare WARP один раз и подключитесь, затем повторите."
-    if "unable to connect" in lower or "daemon" in lower or "service" in lower and "not" in lower:
-        return "Служба WARP не запущена. Запустите клиент Cloudflare WARP."
-    if "terms" in lower and "accept" in lower:
-        return "Нужно принять условия Cloudflare WARP в официальном клиенте."
-    return status.strip()[:200] or "WARP недоступен"
-
-
-def _start_warp_service() -> None:
+def _kill_pid(pid: int) -> None:
+    if not _pid_is_usque(pid):
+        return
     try:
         subprocess.run(
-            ["sc", "start", "warp-svc"],
+            ["taskkill", "/F", "/PID", str(int(pid)), "/T"],
             capture_output=True,
-            timeout=15,
+            timeout=10,
             creationflags=CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         pass
-    time.sleep(2.0)
 
 
-def _ensure_warp_running(log: Log = None) -> tuple[bool, str]:
-    status = warp_status_text()
-    problem = _status_problem(status)
-    if "Служба WARP не запущена" in problem:
-        _start_warp_service()
-        status = warp_status_text()
-        problem = _status_problem(status)
-    if "не зарегистрирован" in problem or "условия" in problem:
-        return False, problem
-    if "Служба WARP не запущена" in problem or "недоступен" in problem:
-        return False, problem
-    return True, status
+def _stop_orphan() -> None:
+    state = _load_state()
+    pid = state.get("pid")
+    if isinstance(pid, int) and pid > 0:
+        _kill_pid(pid)
+    _clear_state()
+
+
+def _start_socks(port: int, http2: bool, log: Log = None) -> subprocess.Popen[bytes]:
+    global _proc, _socks_handle
+
+    exe = find_usque()
+    if exe is None:
+        raise ProxyError("usque.exe не найден")
+    config = _config_path()
+    log_path = _usque_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024:
+            log_path.unlink()
+    except OSError:
+        pass
+    handle = open(log_path, "ab")
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    handle.write(
+        f"\n--- {stamp} usque socks {'http2' if http2 else 'quic'} port {port} ---\n".encode(
+            "utf-8"
+        )
+    )
+    handle.flush()
+    args = [str(exe), "-c", str(config), "socks", "-b", "127.0.0.1", "-p", str(port)]
+    if http2:
+        args.append("--http2")
+    proc = subprocess.Popen(
+        args,
+        stdout=handle,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    _proc = proc
+    _socks_handle = handle
+    _save_state(
+        {
+            "pid": proc.pid,
+            "port": int(port),
+            "transport": "http2" if http2 else "quic",
+        }
+    )
+    return proc
+
+
+def _stop_socks() -> None:
+    global _proc, _socks_handle
+
+    proc = _proc
+    _proc = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=4)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+    handle = _socks_handle
+    _socks_handle = None
+    if handle is not None:
+        try:
+            handle.close()
+        except OSError:
+            pass
+    _clear_state()
 
 
 # --------------------------------------------------------------- SOCKS5 probe
@@ -310,7 +460,7 @@ def _socks5_connect(
 
 
 def probe(port: int | None = None, timeout: float = 8.0) -> bool:
-    """Проверяет, что через локальный SOCKS5 WARP открывается YouTube (TLS)."""
+    """Проверяет, что через локальный SOCKS5 открывается YouTube (TLS)."""
     target_port = int(port or _port or DEFAULT_PORT)
     try:
         sock = _socks5_connect(target_port, "www.youtube.com", 443, timeout)
@@ -343,43 +493,6 @@ def _backup_path() -> Path:
     return paths.app_dir() / "youtube_proxy_policies.json"
 
 
-def _state_path() -> Path:
-    from . import paths
-
-    return paths.app_dir() / "youtube_proxy_warp.json"
-
-
-def _save_state() -> None:
-    try:
-        path = _state_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                {"touched": True, "previous_connected": bool(_previous_connected)}
-            ),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
-
-
-def _load_state() -> dict[str, Any]:
-    try:
-        data = json.loads(_state_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _clear_state() -> None:
-    try:
-        path = _state_path()
-        if path.exists():
-            path.unlink()
-    except OSError:
-        pass
-
-
 def _load_backup() -> dict[str, str]:
     path = _backup_path()
     try:
@@ -396,7 +509,9 @@ def _save_backup(data: dict[str, str]) -> None:
     try:
         if data:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            path.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
         elif path.exists():
             path.unlink()
     except OSError:
@@ -457,7 +572,10 @@ def restore_browser_policies(log: Log = None) -> None:
                     )
                 continue
             with winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+                winreg.HKEY_LOCAL_MACHINE,
+                key,
+                0,
+                winreg.KEY_READ | winreg.KEY_SET_VALUE,
             ) as handle:
                 try:
                     existing, _kind = winreg.QueryValueEx(handle, "ProxySettings")
@@ -474,10 +592,13 @@ def restore_browser_policies(log: Log = None) -> None:
 
 
 def cleanup_stale(log: Log = None) -> None:
-    """Убирает оставшиеся после сбоя политики PAC и режим proxy WARP."""
+    """Убирает оставшиеся после сбоя политики PAC и процесс usque."""
     restore_browser_policies(log)
     try:
-        _warp_disable(log)
+        if _proc is not None and _proc.poll() is None:
+            _stop_socks()
+        else:
+            _stop_orphan()
     except Exception:  # noqa: BLE001
         pass
 
@@ -485,73 +606,23 @@ def cleanup_stale(log: Log = None) -> None:
 # ------------------------------------------------------------- enable/disable
 
 
-def _warp_enable(port: int, log: Log = None) -> tuple[bool, str]:
-    global _previous_connected, _warp_touched
-
-    ok, status = _ensure_warp_running(log)
-    if not ok:
-        return False, status
-
-    _previous_connected = _status_connected(status)
-
-    code, output = _run_warp_tos(["mode", "proxy"])
-    if code != 0:
-        return False, f"warp-cli mode proxy: {output[:160] or 'ошибка'}"
-    _warp_touched = True
-    _save_state()
-
-    code, output = _run_warp(["proxy", "port", str(int(port))])
-    if code != 0 and log:
-        log("DEBUG", f"YouTube WARP: не удалось задать порт {port}: {output[:120]}")
-
-    code, output = _run_warp(["connect"])
-    if code != 0:
-        return False, f"warp-cli connect: {output[:160] or 'ошибка'}"
-
-    deadline = time.monotonic() + 15.0
+def _wait_ready(proc: subprocess.Popen[bytes], port: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        status = warp_status_text()
-        if _status_connected(status):
-            break
+        if proc.poll() is not None:
+            return False
+        if probe(port, timeout=4.0):
+            return True
         time.sleep(0.5)
-    else:
-        return False, "WARP не перешёл в состояние Connected"
-
-    # Ждём, пока локальный SOCKS5 начнёт отвечать и пропустит YouTube.
-    probe_deadline = time.monotonic() + 10.0
-    while time.monotonic() < probe_deadline:
-        if probe(port, timeout=5.0):
-            return True, f"WARP подключён, SOCKS5 127.0.0.1:{int(port)}"
-        time.sleep(0.5)
-    return False, "WARP подключён, но локальный SOCKS5 не пропускает YouTube"
-
-
-def _warp_disable(log: Log = None) -> None:
-    global _warp_touched, _previous_connected
-    if not _warp_touched:
-        state = _load_state()
-        if not state:
-            return
-        _previous_connected = bool(state.get("previous_connected"))
-        _warp_touched = True
-    _warp_touched = False
-    _run_warp_tos(["mode", "warp"])
-    if _previous_connected:
-        _run_warp(["connect"])
-    else:
-        _run_warp(["disconnect"])
-    _clear_state()
-
-
-def _warp_proxy_port(port: int) -> int:
-    return int(port or DEFAULT_PORT)
+    return False
 
 
 def activate(port: int = DEFAULT_PORT, log: Log = None) -> dict[str, Any]:
-    """Включает WARP-прокси для YouTube: WARP → PAC → политики браузеров."""
-    global _enabled, _port, _pac_server, _pac_url
+    """Включает WARP-прокси для YouTube: usque → PAC → политики браузеров."""
+    global _enabled, _port, _pac_server, _pac_url, _transport
 
     with _LOCK:
+        port = int(port or DEFAULT_PORT)
         if _enabled:
             return {
                 "ok": True,
@@ -561,30 +632,71 @@ def activate(port: int = DEFAULT_PORT, log: Log = None) -> dict[str, Any]:
                 "proxy_ok": True,
                 "message": "Уже включено",
             }
-        if not is_installed():
+        if find_usque() is None:
             return {
                 "ok": False,
                 "available": False,
                 "enabled": False,
-                "port": int(port),
+                "port": port,
                 "proxy_ok": False,
-                "message": "Cloudflare WARP не установлен",
+                "message": "Встроенный WARP-клиент usque не найден",
             }
 
-        # На случай прошлого сбоя: вернуть прежние политики перед установкой.
+        # На случай прошлого сбоя: вернуть прежние политики и убрать хвосты.
         restore_browser_policies(log)
+        if _proc is not None and _proc.poll() is None:
+            _stop_socks()
+        else:
+            _stop_orphan()
 
-        ok, message = _warp_enable(port, log)
-        if not ok:
-            _warp_disable(log)
+        ok_reg, reg_message = ensure_registered(log)
+        if not ok_reg:
+            return {
+                "ok": False,
+                "available": True,
+                "enabled": False,
+                "port": port,
+                "proxy_ok": False,
+                "message": reg_message,
+            }
+
+        if log:
+            log("INFO", f"usque: запуск WARP SOCKS5 на 127.0.0.1:{port}…")
+        last_error = ""
+        for http2 in (False, True):
+            label = "HTTP/2" if http2 else "QUIC"
+            try:
+                proc = _start_socks(port, http2, log)
+            except Exception as exc:  # noqa: BLE001
+                last_error = str(exc)
+                continue
+            if _wait_ready(proc, port, timeout=18.0):
+                _transport = "http2" if http2 else "quic"
+                if log:
+                    log(
+                        "INFO",
+                        f"usque: туннель WARP поднят ({label}), SOCKS5 127.0.0.1:{port}",
+                    )
+                break
+            code = proc.poll()
+            _stop_socks()
+            last_error = f"{label}: туннель WARP не поднялся" + (
+                f" (код {code})" if code is not None else ""
+            )
+            if log:
+                if http2:
+                    log("WARN", f"usque: {last_error}")
+                else:
+                    log("WARN", f"usque: {last_error} — пробую HTTP/2")
+        else:
             restore_browser_policies(log)
             return {
                 "ok": False,
                 "available": True,
                 "enabled": False,
-                "port": int(port),
+                "port": port,
                 "proxy_ok": False,
-                "message": message,
+                "message": last_error or "usque не смог подключиться к WARP",
             }
 
         server = PacServer(build_pac(port))
@@ -593,25 +705,27 @@ def activate(port: int = DEFAULT_PORT, log: Log = None) -> dict[str, Any]:
             applied = apply_browser_policies(url, log)
         except Exception as exc:  # noqa: BLE001
             server.stop()
-            _warp_disable(log)
+            _stop_socks()
+            _transport = ""
             restore_browser_policies(log)
             return {
                 "ok": False,
                 "available": True,
                 "enabled": False,
-                "port": int(port),
+                "port": port,
                 "proxy_ok": False,
                 "message": f"Не удалось включить PAC/политику: {exc}",
             }
 
         _pac_server = server
         _pac_url = url
-        _port = _warp_proxy_port(port)
+        _port = port
         _enabled = True
         if log:
             log(
                 "INFO",
-                f"YouTube WARP: PAC {url}, браузеры: {', '.join(applied) or 'не найдены'}",
+                f"YouTube WARP (usque, {_transport.upper()}): PAC {url}, "
+                f"браузеры: {', '.join(applied) or 'не найдены'}",
             )
         return {
             "ok": True,
@@ -619,13 +733,16 @@ def activate(port: int = DEFAULT_PORT, log: Log = None) -> dict[str, Any]:
             "enabled": True,
             "port": _port,
             "proxy_ok": True,
-            "message": "YouTube идёт через WARP. Перезапустите браузер, если он был открыт.",
+            "message": (
+                f"YouTube идёт через WARP ({_transport.upper()}). "
+                "Перезапустите браузер, если он был открыт."
+            ),
         }
 
 
 def deactivate(log: Log = None) -> None:
-    """Выключает прокси: снимает политики, останавливает PAC, возвращает WARP."""
-    global _enabled, _pac_server, _pac_url
+    """Выключает прокси: снимает политики, останавливает PAC и usque."""
+    global _enabled, _pac_server, _pac_url, _transport
 
     with _LOCK:
         server = _pac_server
@@ -634,7 +751,8 @@ def deactivate(log: Log = None) -> None:
         if server is not None:
             server.stop()
         restore_browser_policies(log)
-        _warp_disable(log)
+        _stop_socks()
+        _transport = ""
         _enabled = False
 
 
@@ -645,10 +763,11 @@ def is_active() -> bool:
 def status() -> dict[str, Any]:
     with _LOCK:
         return {
-            "available": is_installed(),
+            "available": find_usque() is not None,
             "enabled": bool(_enabled),
             "port": int(_port),
             "proxy_ok": bool(_enabled),
             "pac_url": _pac_url,
+            "transport": _transport,
             "message": "",
         }

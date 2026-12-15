@@ -711,8 +711,8 @@ class Controller(QObject):
                         self._notify(
                             "warning",
                             "Zapret Manager",
-                            "Cloudflare WARP не установлен. Установите официальный "
-                            "клиент Cloudflare WARP и повторите.",
+                            "Встроенный WARP-клиент usque не найден. "
+                            "Переустановите Zapret Manager.",
                         )
                     else:
                         self._notify(
@@ -762,7 +762,7 @@ class Controller(QObject):
         if not youtube_proxy.is_installed():
             return
         now = time.monotonic()
-        if now - self._youtube_proxy_last_try < 180:
+        if now - self._youtube_proxy_last_try < 300:
             return
         self._youtube_proxy_last_try = now
         self._job_apply_youtube_proxy(True, notify=False)
