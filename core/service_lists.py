@@ -22,6 +22,24 @@ RUTRACKER_DOMAINS: tuple[str, ...] = (
     "rutracker.net",
     "rutracker.org",
 )
+CHATGPT_START = "# zapret-manager: chatgpt (start)"
+CHATGPT_END = "# zapret-manager: chatgpt (end)"
+CHATGPT_DOMAINS: tuple[str, ...] = (
+    "chatgpt.com",
+    "chat.openai.com",
+    "ws.chatgpt.com",
+    "openai.com",
+    "api.openai.com",
+    "platform.openai.com",
+    "auth.openai.com",
+    "auth0.openai.com",
+    "oaistatic.com",
+    "cdn.oaistatic.com",
+    "oaiusercontent.com",
+    "files.oaiusercontent.com",
+    "cdn.auth0.com",
+    "challenges.cloudflare.com",
+)
 SITES_START = "# zapret-manager: custom sites (start)"
 SITES_END = "# zapret-manager: custom sites (end)"
 EXCLUDED_START = "# zapret-manager: excluded sites (start)"
@@ -278,13 +296,20 @@ def ensure_exclude_domains(
         return f"Не удалось обновить list-exclude-user.txt: {exc}"
 
 
-def set_rutracker(root: Path, enabled: bool) -> str | None:
-    """Добавляет/убирает домены rutracker в list-general-user.txt."""
+def _set_domain_block(
+    root: Path,
+    start: str,
+    end: str,
+    domains: tuple[str, ...],
+    label: str,
+    enabled: bool,
+) -> str | None:
+    """Добавляет/убирает блок доменов в list-general-user.txt."""
     path = root / "lists" / "list-general-user.txt"
     try:
         text = path.read_text(encoding="utf-8-sig", errors="replace") if path.is_file() else ""
         lines = text.splitlines()
-        has_block = RUTRACKER_START in lines and RUTRACKER_END in lines
+        has_block = start in lines and end in lines
         if enabled and has_block:
             return None
         if not enabled and not has_block:
@@ -294,10 +319,10 @@ def set_rutracker(root: Path, enabled: bool) -> str | None:
         in_block = False
         for line in lines:
             stripped = line.strip()
-            if stripped == RUTRACKER_START:
+            if stripped == start:
                 in_block = True
                 continue
-            if stripped == RUTRACKER_END:
+            if stripped == end:
                 in_block = False
                 continue
             if not in_block:
@@ -306,18 +331,32 @@ def set_rutracker(root: Path, enabled: bool) -> str | None:
         if enabled:
             while cleaned and not cleaned[-1].strip():
                 cleaned.pop()
-            cleaned.append(RUTRACKER_START)
-            cleaned.extend(RUTRACKER_DOMAINS)
-            cleaned.append(RUTRACKER_END)
+            cleaned.append(start)
+            cleaned.extend(domains)
+            cleaned.append(end)
 
         path.parent.mkdir(parents=True, exist_ok=True)
         new_text = "\n".join(cleaned).rstrip() + "\n"
         path.write_text(new_text, encoding="utf-8", newline="\n")
         if enabled:
-            return "Rutracker: домены добавлены в list-general-user.txt"
-        return "Rutracker: домены убраны из list-general-user.txt"
+            return f"{label}: домены добавлены в list-general-user.txt"
+        return f"{label}: домены убраны из list-general-user.txt"
     except OSError as exc:
-        return f"Rutracker: не удалось обновить list-general-user.txt: {exc}"
+        return f"{label}: не удалось обновить list-general-user.txt: {exc}"
+
+
+def set_rutracker(root: Path, enabled: bool) -> str | None:
+    """Добавляет/убирает домены rutracker в list-general-user.txt."""
+    return _set_domain_block(
+        root, RUTRACKER_START, RUTRACKER_END, RUTRACKER_DOMAINS, "Rutracker", enabled
+    )
+
+
+def set_chatgpt(root: Path, enabled: bool) -> str | None:
+    """Добавляет/убирает домены ChatGPT/OpenAI в list-general-user.txt."""
+    return _set_domain_block(
+        root, CHATGPT_START, CHATGPT_END, CHATGPT_DOMAINS, "ChatGPT", enabled
+    )
 
 
 def normalize_site(value: str) -> str | None:

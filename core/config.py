@@ -34,6 +34,8 @@ class Settings:
     minecraft_server: str = ""
     # Добавлять домены rutracker в список обхода zapret.
     rutracker: bool = False
+    # Добавлять домены ChatGPT/OpenAI в список обхода zapret.
+    chatgpt: bool = False
     # Свои сайты/серверы для списка обхода zapret (нормализованные домены).
     custom_sites: list[str] = field(default_factory=list)
     # Сайты, которые нужно исключить из обхода zapret.

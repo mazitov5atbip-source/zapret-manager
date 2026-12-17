@@ -403,6 +403,19 @@ class MainWindow(QMainWindow):
         options_row.addWidget(rutracker_title)
         options_row.addWidget(self.rutracker_switch)
         options_row.addWidget(self.rutracker_state)
+        options_row.addSpacing(22)
+        chatgpt_title = QLabel("ChatGPT")
+        chatgpt_title.setObjectName("optionTitle")
+        self.chatgpt_switch = ToggleSwitch()
+        self.chatgpt_switch.setToolTip(
+            "Добавляет chatgpt.com, openai.com, oaistatic.com, oaiusercontent.com "
+            "и связанные домены в список обхода zapret и перезапускает стратегию."
+        )
+        self.chatgpt_state = QLabel("OFF")
+        self.chatgpt_state.setObjectName("optionState")
+        options_row.addWidget(chatgpt_title)
+        options_row.addWidget(self.chatgpt_switch)
+        options_row.addWidget(self.chatgpt_state)
         options_row.addStretch(1)
         layout.addLayout(options_row)
 
@@ -421,6 +434,15 @@ class MainWindow(QMainWindow):
         rutracker_hint.setObjectName("footer")
         rutracker_hint.setWordWrap(True)
         layout.addWidget(rutracker_hint)
+
+        chatgpt_hint = QLabel(
+            "ChatGPT: добавляет chatgpt.com, openai.com, oaistatic.com, "
+            "oaiusercontent.com и домены авторизации в список обхода. "
+            "После переключения текущая стратегия перезапускается."
+        )
+        chatgpt_hint.setObjectName("footer")
+        chatgpt_hint.setWordWrap(True)
+        layout.addWidget(chatgpt_hint)
 
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
@@ -880,6 +902,8 @@ class MainWindow(QMainWindow):
         self.force_tcp_switch.toggled.connect(self._apply_settings)
         self.rutracker_switch.toggled.connect(self._update_rutracker_state)
         self.rutracker_switch.toggled.connect(self._apply_settings)
+        self.chatgpt_switch.toggled.connect(self._update_chatgpt_state)
+        self.chatgpt_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._mark_settings_dirty)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
         self.youtube_ws_combo.currentIndexChanged.connect(self._mark_settings_dirty)
@@ -937,6 +961,7 @@ class MainWindow(QMainWindow):
             self.ipset_check,
             self.force_tcp_switch,
             self.rutracker_switch,
+            self.chatgpt_switch,
             self.auto_update_check,
             self.youtube_ws_combo,
             self.notify_errors_check,
@@ -961,6 +986,8 @@ class MainWindow(QMainWindow):
             self._update_force_tcp_state(settings.force_tcp)
             self.rutracker_switch.setChecked(settings.rutracker)
             self._update_rutracker_state(settings.rutracker)
+            self.chatgpt_switch.setChecked(settings.chatgpt)
+            self._update_chatgpt_state(settings.chatgpt)
             self.auto_update_check.setChecked(settings.auto_update)
             index = self.youtube_ws_combo.findData(settings.youtube_ws)
             if index >= 0:
@@ -988,6 +1015,11 @@ class MainWindow(QMainWindow):
         color = "#15803d" if checked else "#64748b"
         self.rutracker_state.setStyleSheet(f"color: {color};")
 
+    def _update_chatgpt_state(self, checked: bool) -> None:
+        self.chatgpt_state.setText("ON" if checked else "OFF")
+        color = "#15803d" if checked else "#64748b"
+        self.chatgpt_state.setStyleSheet(f"color: {color};")
+
     def _mark_settings_dirty(self, *_args) -> None:
         if hasattr(self, "settings_dirty_label"):
             self.settings_dirty_label.setText("Есть несохранённые изменения")
@@ -1013,6 +1045,7 @@ class MainWindow(QMainWindow):
             ipset_mode=self.ipset_check.isChecked(),
             force_tcp=self.force_tcp_switch.isChecked(),
             rutracker=self.rutracker_switch.isChecked(),
+            chatgpt=self.chatgpt_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
             youtube_ws=self.youtube_ws_combo.currentData(),
             notify_errors_only=self.notify_errors_check.isChecked(),
