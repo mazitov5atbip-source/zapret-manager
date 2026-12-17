@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.6.0.7**
+**Версия: 1.6.0.6**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -20,14 +20,6 @@ Discord/YouTube и переподключается при сбоях. Живё�
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
-
-## Что нового в 1.6.0.7
-
-- **ChatGPT в один клик.** Рядом с Rutracker в строке опций появился переключатель
-  «ChatGPT». Он добавляет `chatgpt.com`, `chat.openai.com`, `openai.com`
-  (и поддомены `api.`/`platform.`/`auth.`), `oaistatic.com`, `oaiusercontent.com`,
-  `auth0`/`challenges.cloudflare.com` в `list-general-user.txt` и перезапускает
-  текущую стратегию; при выключении блок убирается. Настройка сохраняется в config.
 
 ## Что нового в 1.6.0.6
 

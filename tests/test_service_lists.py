@@ -56,35 +56,6 @@ def test_ensure_required_domains_appends_missing(tmp_path: Path) -> None:
     assert service_lists.ensure_required_domains(root) == []
 
 
-def test_chatgpt_toggle_adds_and_removes(tmp_path: Path) -> None:
-    root = _root(tmp_path)
-    message = service_lists.set_chatgpt(root, True)
-    path = root / "lists" / "list-general-user.txt"
-    text = path.read_text(encoding="utf-8")
-    for domain in (
-        "chatgpt.com",
-        "openai.com",
-        "oaistatic.com",
-        "oaiusercontent.com",
-        "challenges.cloudflare.com",
-    ):
-        assert domain in text
-    assert message and "ChatGPT" in message
-    # Повторное включение ничего не дублирует.
-    assert service_lists.set_chatgpt(root, True) is None
-    assert [line.strip() for line in text.splitlines()].count("chatgpt.com") == 1
-    # Блок Rutracker при этом не затрагивается.
-    service_lists.set_rutracker(root, True)
-    text = path.read_text(encoding="utf-8")
-    assert "rutracker.org" in text and "chatgpt.com" in text
-    message = service_lists.set_chatgpt(root, False)
-    text = path.read_text(encoding="utf-8")
-    assert message and "ChatGPT" in message
-    assert "chatgpt.com" not in text
-    assert "openai.com" not in text
-    assert "rutracker.org" in text
-
-
 def test_build_warnings_for_ipset_stub(tmp_path: Path) -> None:
     root = _root(tmp_path)
     (root / "bin").mkdir()

@@ -380,14 +380,6 @@ class Controller(QObject):
                 self._log("INFO", message)
             self._cancel.clear()
             self._submit("switch", self._job_reconnect, dedupe=True)
-        if "chatgpt" in changes and self.root is not None:
-            message = service_lists.set_chatgpt(
-                self.root, self.config.settings.chatgpt
-            )
-            if message:
-                self._log("INFO", message)
-            self._cancel.clear()
-            self._submit("switch", self._job_reconnect, dedupe=True)
         if "minecraft_server" in changes:
             self._submit("game-check", self._job_check_game_server, dedupe=True)
         if "youtube_ws" in changes and self.root is not None:
@@ -1187,9 +1179,6 @@ class Controller(QObject):
         if message:
             self._log("INFO", message)
         message = service_lists.set_rutracker(self.root, settings.rutracker)
-        if message:
-            self._log("INFO", message)
-        message = service_lists.set_chatgpt(self.root, settings.chatgpt)
         if message:
             self._log("INFO", message)
         message = service_lists.set_custom_sites(self.root, settings.custom_sites)
