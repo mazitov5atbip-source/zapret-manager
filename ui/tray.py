@@ -41,6 +41,7 @@ class TrayApp(QObject):
         self.update_action.setVisible(False)
         self.telegram_action = self.menu.addAction("Telegram: прокси…")
         self.bcu_action = self.menu.addAction("Удаление программ (BCU)")
+        self.booster_action = self.menu.addAction("Игровой бустер (GearUP / Netch)")
         self.strategies_menu = self.menu.addMenu("Выбрать стратегию")
         self.menu.addSeparator()
 
@@ -63,6 +64,7 @@ class TrayApp(QObject):
         self.update_action.triggered.connect(self.controller.install_update)
         self.telegram_action.triggered.connect(self._open_telegram_settings)
         self.bcu_action.triggered.connect(self.window.open_bcu)
+        self.booster_action.triggered.connect(self.window.open_booster)
         self.open_action.triggered.connect(self.show_window)
         self.program_action.triggered.connect(
             lambda: self._open_folder(paths.app_dir())

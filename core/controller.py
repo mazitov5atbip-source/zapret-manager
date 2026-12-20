@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
+from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, gearup, netch, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
 from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -75,6 +75,8 @@ class Controller(QObject):
     bcu_changed = pyqtSignal(bool)
     bcu_update_available = pyqtSignal(object)
     discord_changed = pyqtSignal(bool)
+    gearup_changed = pyqtSignal(bool)
+    netch_changed = pyqtSignal(bool)
     youtube_proxy_changed = pyqtSignal(object)
     download_progress = pyqtSignal(object)
     custom_sites_changed = pyqtSignal(object)
@@ -555,6 +557,12 @@ class Controller(QObject):
     def install_discord(self) -> None:
         self._submit("discord-install", self._job_install_discord, dedupe=True)
 
+    def install_gearup(self) -> None:
+        self._submit("gearup-install", self._job_install_gearup, dedupe=True)
+
+    def install_netch(self) -> None:
+        self._submit("netch-install", self._job_install_netch, dedupe=True)
+
     def cancel_download(self) -> None:
         self._download_cancel.set()
         self._log("WARN", "Скачивание отменено пользователем")
@@ -673,6 +681,82 @@ class Controller(QObject):
         self.download_progress.emit({"kind": "discord", "done": True})
         self._notify("info", "Zapret Manager", "Discord установлен")
         self.discord_changed.emit(True)
+
+    def _job_install_gearup(self) -> None:
+        if self._stop.is_set():
+            return
+        if gearup.is_installed():
+            self._log("INFO", "GearUP Booster уже установлен")
+            self.gearup_changed.emit(True)
+            return
+        self._download_cancel.clear()
+        self._log("INFO", "GearUP: подготовка установки…")
+        try:
+
+            def progress(received: int, total: int) -> None:
+                self.download_progress.emit(
+                    {
+                        "kind": "gearup",
+                        "received": received,
+                        "total": total or 35_500_000,
+                        "label": "GearUP Booster",
+                    }
+                )
+
+            gearup.install(
+                self._log,
+                progress=progress,
+                should_cancel=self._download_cancel.is_set,
+            )
+        except Exception as exc:  # noqa: BLE001
+            cancelled = "отменено" in str(exc).lower()
+            self._log("WARN" if cancelled else "ERROR", f"GearUP: {exc}")
+            if not cancelled:
+                self._notify("error", "Zapret Manager", f"GearUP: {exc}")
+            self.download_progress.emit(
+                {"kind": "gearup", "done": True, "cancelled": cancelled}
+            )
+            self.gearup_changed.emit(gearup.is_installed())
+            return
+        self.download_progress.emit({"kind": "gearup", "done": True})
+        self._notify("info", "Zapret Manager", "GearUP Booster установлен")
+        self.gearup_changed.emit(True)
+
+    def _job_install_netch(self) -> None:
+        if self._stop.is_set():
+            return
+        self._download_cancel.clear()
+        self._log("INFO", "Netch: подготовка установки…")
+        try:
+
+            def progress(received: int, total: int) -> None:
+                self.download_progress.emit(
+                    {
+                        "kind": "netch",
+                        "received": received,
+                        "total": total or 53_300_000,
+                        "label": "Netch",
+                    }
+                )
+
+            netch.install(
+                self._log,
+                progress=progress,
+                should_cancel=self._download_cancel.is_set,
+            )
+        except Exception as exc:  # noqa: BLE001
+            cancelled = "отменено" in str(exc).lower()
+            self._log("WARN" if cancelled else "ERROR", f"Netch: {exc}")
+            if not cancelled:
+                self._notify("error", "Zapret Manager", f"Netch: {exc}")
+            self.download_progress.emit(
+                {"kind": "netch", "done": True, "cancelled": cancelled}
+            )
+            self.netch_changed.emit(netch.is_installed())
+            return
+        self.download_progress.emit({"kind": "netch", "done": True})
+        self._notify("info", "Zapret Manager", "Netch установлен")
+        self.netch_changed.emit(True)
 
     # ------------------------------------------------------------ YouTube WARP
     def set_youtube_proxy(self, enabled: bool) -> None:

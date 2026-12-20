@@ -41,7 +41,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import bcu, discord, paths, telegram, updater
+from core import bcu, discord, gearup, netch, paths, telegram, updater
 from core.applog import directory_size
 from core.controller import (
     STATUS_ACTIVE,
@@ -282,10 +282,11 @@ class MainWindow(QMainWindow):
         programs_layout.addWidget(self.bcu_cancel_button)
         self.addon_catalog_button = QPushButton("Каталог дополнений…")
         programs_layout.addWidget(self.addon_catalog_button)
-        self.addon_more = QPushButton("+ Скоро: новые дополнения")
-        self.addon_more.setEnabled(False)
-        self.addon_more.setToolTip("Здесь будут появляться новые программы")
-        programs_layout.addWidget(self.addon_more)
+        self.booster_button = QPushButton("Игровой бустер (GearUP / Netch)…")
+        self.booster_button.setToolTip(
+            "Игровые ускорители: официальный GearUP Booster и открытый аналог Netch (GitHub)"
+        )
+        programs_layout.addWidget(self.booster_button)
         side.addWidget(programs_box)
         youtube_proxy_box = QGroupBox("YouTube через WARP (usque)")
         youtube_proxy_layout = QVBoxLayout(youtube_proxy_box)
@@ -315,6 +316,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_strategies_tab(), "Стратегии")
         self.tabs.addTab(self._build_logs_tab(), "Логи")
         self.tabs.addTab(self._build_settings_tab(), "Настройки")
+        self.tabs.addTab(self._build_booster_tab(), "Бустер")
         self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(lambda _index: self._update_menu_state())
         right_layout.addWidget(self.tabs, 1)
@@ -344,7 +346,135 @@ class MainWindow(QMainWindow):
         self._refresh_youtube_proxy(self.controller.youtube_proxy_status)
         self._refresh_discord()
         self._refresh_bcu()
+        self._refresh_gearup()
+        self._refresh_netch()
         self._refresh_sites_menu()
+
+    def _build_booster_tab(self) -> QWidget:
+        content = QWidget()
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(10)
+
+        intro = QLabel(
+            "Игровые ускорители (бустеры) снижают пинг и потери пакетов: трафик игры идёт "
+            "через оптимизированные серверы. Ниже — официальный GearUP Booster (закрытый, "
+            "бесплатная пробная версия) и открытый аналог Netch с GitHub. Zapret Manager "
+            "работает для них оболочкой: статус, установка, запуск, ссылки."
+        )
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        gearup_box = QGroupBox("GearUP Booster — официальный ускоритель (бесплатная проба)")
+        gearup_layout = QVBoxLayout(gearup_box)
+        gearup_layout.setContentsMargins(12, 12, 12, 12)
+        gearup_layout.setSpacing(6)
+        self.gearup_status_label = QLabel("Проверка…")
+        self.gearup_status_label.setObjectName("footer")
+        self.gearup_status_label.setWordWrap(True)
+        gearup_layout.addWidget(self.gearup_status_label)
+        gearup_description = QLabel(
+            "Ускоритель для ПК-игр и консолей от GearUP (gearupbooster.com): собственные серверы, "
+            "снижение пинга и потерь пакетов, поддержка 3000+ игр. Установщик (~34 МБ) "
+            "скачивается только с официальных доменов gearupbooster.com / gearupportal.com; "
+            "если провайдер блокирует загрузку, оболочка пробует скачать через локальный "
+            "WARP-туннель (включается галочкой «YouTube через WARP» в боковой панели). "
+            "Для работы GearUP нужна регистрация в сервисе; есть бесплатная пробная версия."
+        )
+        gearup_description.setWordWrap(True)
+        gearup_layout.addWidget(gearup_description)
+        gearup_warning = QLabel(
+            "⚠ GearUP устанавливает сетевые драйверы (WFP/LSP/TAP/WinTun) и может конфликтовать "
+            "с zapret и другими VPN/прокси. Если обход DPI перестал работать — выключите или "
+            "удалите GearUP Booster."
+        )
+        gearup_warning.setWordWrap(True)
+        gearup_warning.setStyleSheet("color:#b45309;")
+        gearup_layout.addWidget(gearup_warning)
+        gearup_buttons = QHBoxLayout()
+        gearup_buttons.setSpacing(8)
+        self.gearup_button = QPushButton("Установить GearUP")
+        self.gearup_button.setObjectName("primary")
+        self.gearup_button.setToolTip(
+            "Скачать официальный установщик GearUP Booster и установить (тихо, в tools\\GearUPBooster)"
+        )
+        self.gearup_site_button = QPushButton("Сайт GearUP")
+        self.gearup_site_button.setToolTip("Открыть официальный сайт gearupbooster.com")
+        self.gearup_cancel_button = QPushButton("Отменить скачивание")
+        self.gearup_cancel_button.hide()
+        gearup_buttons.addWidget(self.gearup_button)
+        gearup_buttons.addWidget(self.gearup_site_button)
+        gearup_buttons.addWidget(self.gearup_cancel_button)
+        gearup_buttons.addStretch(1)
+        gearup_layout.addLayout(gearup_buttons)
+        self.gearup_progress = QProgressBar()
+        self.gearup_progress.setFixedHeight(14)
+        self.gearup_progress.setTextVisible(True)
+        self.gearup_progress.setRange(0, 100)
+        self.gearup_progress.hide()
+        gearup_layout.addWidget(self.gearup_progress)
+        outer.addWidget(gearup_box)
+
+        netch_box = QGroupBox("Netch — открытый аналог с GitHub (GPL-3.0)")
+        netch_layout = QVBoxLayout(netch_box)
+        netch_layout.setContentsMargins(12, 12, 12, 12)
+        netch_layout.setSpacing(6)
+        self.netch_status_label = QLabel("Проверка…")
+        self.netch_status_label.setObjectName("footer")
+        self.netch_status_label.setWordWrap(True)
+        netch_layout.addWidget(self.netch_status_label)
+        netch_description = QLabel(
+            "Открытый игровой прокси-клиент для Windows x64 (github.com/netchx/netch, ~18 000 звёзд): "
+            "маршрутизирует трафик выбранных игр и приложений через ваши прокси-серверы "
+            "(Mihomo, sing-box, Xray), содержит сотни готовых игровых правил и умеет "
+            "поднимать WinTun-туннель. Бесплатный, но собственных серверов-релеев не "
+            "предоставляет — нужен свой прокси/VPN-сервер или подписка. Портативная сборка "
+            "self-contained (~53 МБ) скачивается с GitHub и распаковывается в tools\\Netch; "
+            "при первом запуске может потребоваться установка WinTun-драйвера (запуск от администратора)."
+        )
+        netch_description.setWordWrap(True)
+        netch_layout.addWidget(netch_description)
+        netch_buttons = QHBoxLayout()
+        netch_buttons.setSpacing(8)
+        self.netch_button = QPushButton("Скачать Netch")
+        self.netch_button.setObjectName("primary")
+        self.netch_button.setToolTip(
+            "Скачать последнюю портативную сборку Netch с GitHub и распаковать в tools\\Netch"
+        )
+        self.netch_site_button = QPushButton("GitHub Netch")
+        self.netch_site_button.setToolTip("Открыть репозиторий netchx/netch на GitHub")
+        self.netch_cancel_button = QPushButton("Отменить скачивание")
+        self.netch_cancel_button.hide()
+        netch_buttons.addWidget(self.netch_button)
+        netch_buttons.addWidget(self.netch_site_button)
+        netch_buttons.addWidget(self.netch_cancel_button)
+        netch_buttons.addStretch(1)
+        netch_layout.addLayout(netch_buttons)
+        self.netch_progress = QProgressBar()
+        self.netch_progress.setFixedHeight(14)
+        self.netch_progress.setTextVisible(True)
+        self.netch_progress.setRange(0, 100)
+        self.netch_progress.hide()
+        netch_layout.addWidget(self.netch_progress)
+        outer.addWidget(netch_box)
+
+        note = QLabel(
+            "Другие открытые варианты: lagvex (MIT, WinTun + собственный VPS-релей: "
+            "github.com/ThanhNguyxnOrg/lagvex) — требует развернуть релей на своём VPS. "
+            "Готовых бесплатных открытых серверов-релеев, как у GearUP, не существует: "
+            "ускорители работают на инфраструктуре провайдера."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("footer")
+        outer.addWidget(note)
+        outer.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll
 
     def _build_strategies_tab(self) -> QWidget:
         widget = QWidget()
@@ -895,11 +1025,24 @@ class MainWindow(QMainWindow):
         self.bcu_remove_button.clicked.connect(self._remove_bcu)
         self.bcu_cancel_button.clicked.connect(self.controller.cancel_download)
         self.addon_catalog_button.clicked.connect(self._show_addon_catalog)
+        self.booster_button.clicked.connect(self.open_booster)
+        self.gearup_button.clicked.connect(self._gearup_action)
+        self.gearup_site_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(gearup.SITE_URL))
+        )
+        self.gearup_cancel_button.clicked.connect(self.controller.cancel_download)
+        self.netch_button.clicked.connect(self._netch_action)
+        self.netch_site_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(netch.REPO_URL))
+        )
+        self.netch_cancel_button.clicked.connect(self.controller.cancel_download)
         self.youtube_proxy_check.toggled.connect(self._on_youtube_proxy_toggled)
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
         self.controller.discord_changed.connect(self._on_discord_changed)
+        self.controller.gearup_changed.connect(self._on_gearup_changed)
+        self.controller.netch_changed.connect(self._on_netch_changed)
         self.controller.youtube_proxy_changed.connect(self._on_youtube_proxy_changed)
         self.controller.bcu_update_available.connect(self._on_bcu_update)
         self.controller.download_progress.connect(self._on_download_progress)
@@ -1097,6 +1240,9 @@ class MainWindow(QMainWindow):
         logs = menu.addAction("Логи")
         logs.setCheckable(True)
         logs.setChecked(current == 1)
+        booster = menu.addAction("Бустер (GearUP / Netch)")
+        booster.setCheckable(True)
+        booster.setChecked(current == 3)
         chosen = menu.exec(
             self.menu_button.mapToGlobal(self.menu_button.rect().bottomRight())
         )
@@ -1106,9 +1252,11 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(2)
         elif chosen == logs:
             self.tabs.setCurrentIndex(1)
+        elif chosen == booster:
+            self.tabs.setCurrentIndex(3)
 
     def _update_menu_state(self) -> None:
-        names = {0: "Стратегии", 1: "Логи", 2: "Настройки"}
+        names = {0: "Стратегии", 1: "Логи", 2: "Настройки", 3: "Бустер"}
         current = names.get(self.tabs.currentIndex())
         if current:
             self.menu_button.setToolTip(f"Меню (открыто: {current})")
@@ -1327,6 +1475,71 @@ class MainWindow(QMainWindow):
         self.discord_button.setText("Скачивание…")
         self.controller.install_discord()
 
+    def _refresh_gearup(self) -> None:
+        executable = gearup.find_executable()
+        if executable is not None:
+            version = gearup.installed_version()
+            title = "GearUP Booster установлен"
+            if version:
+                title += f" {version}"
+            title += f"\n{executable.parent}"
+            self.gearup_status_label.setText(title)
+            self.gearup_button.setText("Открыть GearUP")
+        else:
+            self.gearup_status_label.setText(
+                "Не установлен. Официальный установщик ~34 МБ (GearUP Booster, бесплатная проба)."
+            )
+            self.gearup_button.setText("Установить GearUP")
+        self.gearup_button.setEnabled(True)
+
+    def _on_gearup_changed(self, _installed: bool) -> None:
+        self._refresh_gearup()
+
+    def _gearup_action(self) -> None:
+        if gearup.is_installed():
+            try:
+                gearup.launch()
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "GearUP Booster", str(exc))
+            return
+        self.gearup_button.setEnabled(False)
+        self.gearup_button.setText("Скачивание…")
+        self.controller.install_gearup()
+
+    def _refresh_netch(self) -> None:
+        executable = netch.find_executable()
+        if executable is not None:
+            version = netch.installed_version()
+            title = "Netch установлен"
+            if version:
+                title += f" {version}"
+            title += f"\n{executable.parent}"
+            self.netch_status_label.setText(title)
+            self.netch_button.setText("Открыть Netch")
+        else:
+            self.netch_status_label.setText(
+                "Не установлен. Портативная сборка self-contained ~53 МБ с GitHub (GPL-3.0)."
+            )
+            self.netch_button.setText("Скачать Netch")
+        self.netch_button.setEnabled(True)
+
+    def _on_netch_changed(self, _installed: bool) -> None:
+        self._refresh_netch()
+
+    def _netch_action(self) -> None:
+        if netch.is_installed():
+            try:
+                netch.launch()
+            except Exception as exc:  # noqa: BLE001
+                QMessageBox.warning(self, "Netch", str(exc))
+            return
+        self.netch_button.setEnabled(False)
+        self.netch_button.setText("Скачивание…")
+        self.controller.install_netch()
+
+    def open_booster(self) -> None:
+        self.tabs.setCurrentIndex(3)
+
     def _refresh_bcu(self) -> None:
         executable = bcu.find_executable()
         if executable is not None:
@@ -1372,6 +1585,14 @@ class MainWindow(QMainWindow):
             progress = self.bcu_progress
             cancel = self.bcu_cancel_button
             button = self.bcu_button
+        elif kind == "gearup":
+            progress = self.gearup_progress
+            cancel = self.gearup_cancel_button
+            button = self.gearup_button
+        elif kind == "netch":
+            progress = self.netch_progress
+            cancel = self.netch_cancel_button
+            button = self.netch_button
         else:
             return
         if data.get("done"):
@@ -1408,7 +1629,14 @@ class MainWindow(QMainWindow):
             "Bulk Crap Uninstaller — пакетное удаление программ",
             "  статус: " + ("установлен" if bcu.is_installed() else "не установлен"),
             "",
-            "В следующих версиях здесь появятся другие дополнения.",
+            "GearUP Booster — официальный игровой ускоритель (закрытый, бесплатная проба)",
+            "  статус: " + ("установлен" if gearup.is_installed() else "не установлен"),
+            "",
+            "Netch — открытый игровой прокси-клиент с GitHub (GPL-3.0)",
+            "  статус: " + ("установлен" if netch.is_installed() else "не установлен"),
+            "",
+            "Установка и запуск GearUP Booster и Netch — во вкладке «Бустер» (кнопка "
+            "«Игровой бустер (GearUP / Netch)…» в боковой панели или меню ☰).",
         ]
         QMessageBox.information(self, "Каталог дополнений", "\n".join(lines))
 
