@@ -14,17 +14,20 @@ GearUP. Приложение не может управлять его аксе�
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import os
 import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+from ctypes import wintypes
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urljoin, urlsplit
@@ -32,9 +35,41 @@ from urllib.parse import urljoin, urlsplit
 SITE_URL = "https://www.gearupbooster.com/ru/"
 DOWNLOAD_HOST = "https://download.booster.gearupportal.com"
 AK_DOWNLOAD_HOST = "https://ak-download.booster.gearupportal.com"
-DEFAULT_BUILD = "9240"
-DEFAULT_VERSION = "2.59.0"
-FALLBACK_URL = f"{DOWNLOAD_HOST}/{DEFAULT_BUILD}/GearUP-{DEFAULT_VERSION}-win.exe"
+DEFAULT_BUILD = "9285"
+DEFAULT_VERSION = "3.11.0"
+FALLBACK_URL = (
+    f"{DOWNLOAD_HOST}/{DEFAULT_BUILD}/GearUP-{DEFAULT_VERSION}-win.exe"
+    f"?name=GearUP-{DEFAULT_VERSION}-win.exe"
+)
+AK_FALLBACK_URL = (
+    f"{AK_DOWNLOAD_HOST}/{DEFAULT_BUILD}/GearUP-{DEFAULT_VERSION}-win.exe"
+    f"?name=GearUP-{DEFAULT_VERSION}-win.exe"
+)
+HOSTS_PATH = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "etc" / "hosts"
+HOSTS_BEGIN = "# ZapretManager GearUP Booster begin"
+HOSTS_END = "# ZapretManager GearUP Booster end"
+
+# Стабильные IP для доменов GearUP. Локальный DNS провайдера отдаёт недоступные
+# Akamai-адреса (23.215.x / 23.53.x / 2.16.x) и TLS до них зависает. Адреса
+# 164.215.74.x (ближайший PoP, их отдаёт AdGuard DNS) и 104.16/104.18 (Cloudflare)
+# проверены с этого региона: 8 из 8 успешных TLS+HTTP-подключений к каждому.
+DNS_OVERRIDES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("service.booster.gearupportal.com", ("164.215.74.10", "164.215.74.17", "104.16.159.112")),
+    ("win.booster.gearupportal.com", ("164.215.74.40", "164.215.74.18", "104.16.160.112")),
+    ("activity.booster.gearupportal.com", ("164.215.74.26", "164.215.74.16", "104.16.159.112")),
+    ("event.sc.gearupportal.com", ("164.215.74.26", "164.215.74.17", "104.18.50.182")),
+    ("www.gearupbooster.com", ("104.18.54.216", "104.18.48.78")),
+    # Апекс нужен для проверки «Сайт gearupbooster.com» и переходов с www.
+    ("gearupbooster.com", ("34.36.74.73",)),
+    ("ak-download.booster.gearupportal.com", ("164.215.74.16", "164.215.74.32")),
+    ("download.booster.gearupportal.com", ("164.215.74.25", "164.215.74.27")),
+    ("update.booster.gearupportal.com", ("164.215.74.27", "164.215.74.35")),
+    ("res.booster.gearupportal.com", ("164.215.74.16", "164.215.74.26")),
+    ("log.booster.gearupportal.com", ("164.215.74.10", "164.215.74.33")),
+    ("tglg.booster.gearupportal.com", ("34.102.154.42",)),
+    ("sentry.guinfra.com", ("34.117.186.195",)),
+    ("fcount-api.app.guinfra.com", ("212.188.39.16", "212.188.39.26")),
+)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -152,6 +187,35 @@ def is_installed() -> bool:
     return find_executable() is not None
 
 
+def _file_version(path: Path) -> str:
+    """Версия exe из PE-ресурса (для GearUP 3.11+, где нет DisplayVersion в реестре)."""
+    try:
+        version = ctypes.windll.version
+        size = version.GetFileVersionInfoSizeW(str(path), None)
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(str(path), 0, size, buf):
+            return ""
+        ptr = ctypes.c_void_p()
+        length = wintypes.UINT()
+        if not version.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+            return ""
+        if length.value < 16 or not ptr.value:
+            return ""
+        data = ctypes.string_at(ptr.value, 16)
+        _sig, _sv, fv_ms, fv_ls = struct.unpack("<IIII", data)
+        major = (fv_ms >> 16) & 0xFFFF
+        minor = fv_ms & 0xFFFF
+        build = (fv_ls >> 16) & 0xFFFF
+        rev = fv_ls & 0xFFFF
+        if major == 0:
+            return ""
+        return f"{major}.{minor}.{build}.{rev}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def installed_version() -> str:
     info = _read_uninstall_info()
     version = info.get("DisplayVersion", "").strip()
@@ -160,6 +224,10 @@ def installed_version() -> str:
     executable = find_executable()
     if executable is None:
         return ""
+    for path in (executable, executable.parent / "9285" / "gearup_booster.exe"):
+        file_version = _file_version(path) if path.is_file() else ""
+        if file_version:
+            return file_version
     version_file = executable.parent / "version.txt"
     try:
         return version_file.read_text(encoding="utf-8").strip()
@@ -167,11 +235,142 @@ def installed_version() -> str:
         return ""
 
 
+# ----------------------------------------------------------- hosts / DNS
+
+
+def build_hosts_block() -> str:
+    lines = [HOSTS_BEGIN]
+    for host, ips in DNS_OVERRIDES:
+        for ip in ips:
+            lines.append(f"{ip} {host}")
+    lines.append(HOSTS_END)
+    return "\n".join(lines)
+
+
+def apply_dns_overrides(log: Callable[[str, str], None] | None = None) -> bool:
+    """Прописывает стабильные адреса GearUP в hosts (идемпотентно).
+
+    Локальный DNS в РФ отдаёт для доменов GearUP недоступные Akamai-адреса;
+    Cloudflare-адреса из DNS_OVERRIDES отвечают стабильно. Требуются права
+    администратора (приложение запускается с UAC-манифестом).
+    """
+    if os.name != "nt":
+        return False
+    try:
+        existing_raw = HOSTS_PATH.read_bytes()
+    except OSError:
+        existing_raw = b""
+    # surrogateescape сохраняет любые не-UTF-8 байты (например, старые ANSI-комментарии).
+    existing = existing_raw.decode("utf-8", errors="surrogateescape")
+    pattern = re.compile(
+        r"\r?\n?" + re.escape(HOSTS_BEGIN) + r".*?" + re.escape(HOSTS_END) + r"\r?\n?",
+        re.S,
+    )
+    base = pattern.sub("\n", existing).rstrip("\r\n")
+    block = build_hosts_block().replace("\n", "\r\n")
+    new_text = (base + "\r\n\r\n" if base else "") + block + "\r\n"
+    new_bytes = new_text.encode("utf-8", errors="surrogateescape")
+    if new_bytes == existing_raw:
+        return False
+    try:
+        HOSTS_PATH.write_bytes(new_bytes)
+    except OSError as exc:
+        if log:
+            log("WARN", f"GearUP: не удалось обновить hosts ({exc})")
+        return False
+    try:
+        subprocess.run(
+            ["ipconfig", "/flushdns"],
+            capture_output=True,
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if log:
+        log(
+            "INFO",
+            f"GearUP: прописаны стабильные адреса в hosts ({len(DNS_OVERRIDES)} доменов) и сброшен кэш DNS",
+        )
+    return True
+
+
+def remove_dns_overrides(log: Callable[[str, str], None] | None = None) -> bool:
+    try:
+        existing_raw = HOSTS_PATH.read_bytes()
+    except OSError:
+        return False
+    existing = existing_raw.decode("utf-8", errors="surrogateescape")
+    pattern = re.compile(
+        r"\r?\n?" + re.escape(HOSTS_BEGIN) + r".*?" + re.escape(HOSTS_END) + r"\r?\n?",
+        re.S,
+    )
+    if not pattern.search(existing):
+        return False
+    new_text = pattern.sub("\n", existing).rstrip("\r\n") + "\r\n"
+    try:
+        HOSTS_PATH.write_bytes(new_text.encode("utf-8", errors="surrogateescape"))
+    except OSError as exc:
+        if log:
+            log("WARN", f"GearUP: не удалось очистить hosts ({exc})")
+        return False
+    if log:
+        log("INFO", "GearUP: блок адресов удалён из hosts")
+    return True
+
+
+def _running_window() -> int:
+    """HWND главного окна запущенного GearUP (0, если не найдено)."""
+    try:
+        user32 = ctypes.windll.user32
+        found = [0]
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def enum_proc(hwnd, _lparam):
+            text = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, text, 256)
+            if text.value == "GearUP":
+                found[0] = int(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(enum_proc, 0)
+        return found[0]
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _process_running(name: str) -> bool:
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"],
+            capture_output=True,
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        return name.lower().encode() in out.stdout.lower().replace(b"\x00", b"")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def launch() -> subprocess.Popen[bytes] | None:
-    """Запускает установленный GearUP Booster."""
+    """Запускает установленный GearUP Booster (или показывает уже запущенное окно)."""
     executable = find_executable()
     if executable is None:
         raise GearUpError("GearUP Booster не установлен")
+    apply_dns_overrides()
+    if _process_running("gearup_booster.exe"):
+        hwnd = _running_window()
+        if hwnd:
+            try:
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+            except Exception:  # noqa: BLE001
+                pass
+        return None
     try:
         return subprocess.Popen(
             [str(executable)],
@@ -191,9 +390,19 @@ def _fetch_text(url: str, timeout: float = 12.0) -> str:
         return response.read(2_000_000).decode("utf-8", errors="replace")
 
 
+def _version_tuple(value: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for chunk in str(value).split("."):
+        try:
+            parts.append(int(chunk))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts) or (0,)
+
+
 def fetch_download_sources(timeout: float = 12.0) -> list[str]:
-    """Возвращает список официальных URL установщика (свежая версия с сайта + запасные)."""
-    version = DEFAULT_VERSION
+    """Возвращает список официальных URL установщика (свежая версия + известная 3.11.0/9285)."""
+    version = "0.0.0"
     urls: list[str] = []
     try:
         page = _fetch_text(SITE_URL, timeout)
@@ -205,20 +414,21 @@ def fetch_download_sources(timeout: float = 12.0) -> list[str]:
             if ver:
                 version = ver.group(1)
             for item in re.finditer(r'FALLBACK_URL\s*:\s*"([^"]+\.exe)"', js):
-                urls.append(item.group(1))
-            host_match = re.search(r'DOWNLOAD_URL\s*:\s*"([^"]+)"', js)
-            if host_match:
-                host = host_match.group(1).rstrip("/") or DOWNLOAD_HOST
-                urls.append(f"{host}/{DEFAULT_BUILD}/GearUP-{version}-win.exe")
+                found_url = item.group(1)
+                vm = re.search(r"GearUP-([0-9.]+)-win\.exe", found_url)
+                if vm and _version_tuple(vm.group(1)) > _version_tuple(DEFAULT_VERSION):
+                    urls.append(found_url)
     except Exception:  # noqa: BLE001
         pass
-    # Зеркало ak-download и запасные адреса (официальные хосты GearUP).
-    urls.append(f"{AK_DOWNLOAD_HOST}/{DEFAULT_BUILD}/GearUP-{version}-win.exe")
+    # Если сайт отдал более новую версию, чем известная, — пробуем и её (build может отличаться).
+    if _version_tuple(version) > _version_tuple(DEFAULT_VERSION):
+        urls.append(f"{AK_DOWNLOAD_HOST}/{DEFAULT_BUILD}/GearUP-{version}-win.exe")
+        urls.append(f"{DOWNLOAD_HOST}/{DEFAULT_BUILD}/GearUP-{version}-win.exe")
+    # Актуальная известная версия 3.11.0 (build 9285) — в приоритете, зеркало ak-download первым.
+    urls.append(AK_FALLBACK_URL)
     urls.append(FALLBACK_URL)
-    urls.append(FALLBACK_URL.replace("https://download.", "https://ak-download."))
     result: list[str] = []
     seen: set[str] = set()
-    # сначала ak-download (чаще доступен), потом download.*
     for url in sorted(urls, key=lambda u: 0 if "ak-download." in u else 1):
         key = url.lower()
         if key not in seen:
@@ -402,6 +612,7 @@ def download_installer(
     should_cancel: Callable[[], bool] | None = None,
 ) -> Path:
     """Скачивает официальный установщик GearUP (напрямую или через локальный WARP)."""
+    apply_dns_overrides(log)
     urls = fetch_download_sources()
     errors: list[str] = []
     for url in urls:
@@ -485,7 +696,9 @@ def install(
     """Скачивает официальный установщик и устанавливает GearUP Booster."""
     executable = find_executable()
     if executable is not None:
+        apply_dns_overrides(log)
         return executable
+    apply_dns_overrides(log)
     temp_dir = Path(tempfile.mkdtemp(prefix="zm-gearup-"))
     try:
         setup = temp_dir / "GearUP-setup.exe"
@@ -526,6 +739,7 @@ def install(
             executable = _wait_installed(90, should_cancel)
         if executable is None:
             raise GearUpError("Установщик GearUP завершился, но GearUP Booster не найден")
+        apply_dns_overrides(log)
         if log:
             log("INFO", f"GearUP Booster установлен: {executable}")
         return executable

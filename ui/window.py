@@ -375,18 +375,22 @@ class MainWindow(QMainWindow):
         gearup_layout.addWidget(self.gearup_status_label)
         gearup_description = QLabel(
             "Ускоритель для ПК-игр и консолей от GearUP (gearupbooster.com): собственные серверы, "
-            "снижение пинга и потерь пакетов, поддержка 3000+ игр. Установщик (~34 МБ) "
-            "скачивается только с официальных доменов gearupbooster.com / gearupportal.com; "
-            "если провайдер блокирует загрузку, оболочка пробует скачать через локальный "
-            "WARP-туннель (включается галочкой «YouTube через WARP» в боковой панели). "
-            "Для работы GearUP нужна регистрация в сервисе; есть бесплатная пробная версия."
+            "снижение пинга и потерь пакетов, поддержка 3000+ игр. Установщик (~34 МБ, "
+            "актуальная версия 3.11.0) скачивается только с официальных доменов "
+            "gearupbooster.com / gearupportal.com; если провайдер блокирует загрузку, оболочка "
+            "пробует скачать через локальный WARP-туннель. Для стабильной работы GearUP оболочка "
+            "автоматически прописывает рабочие адреса его доменов в hosts (местный DNS отдаёт "
+            "недоступные Akamai-адреса) и сбрасывает кэш DNS. Для работы GearUP нужна регистрация "
+            "в сервисе; есть бесплатная пробная версия."
         )
         gearup_description.setWordWrap(True)
         gearup_layout.addWidget(gearup_description)
         gearup_warning = QLabel(
-            "⚠ GearUP устанавливает сетевые драйверы (WFP/LSP/TAP/WinTun) и может конфликтовать "
-            "с zapret и другими VPN/прокси. Если обход DPI перестал работать — выключите или "
-            "удалите GearUP Booster."
+            "Совместимость с zapret: обход DPI обрабатывает только свои домены (YouTube, Discord, "
+            "«Мои адреса»), а GearUP ускоряет трафик выбранных игр — они не пересекаются. GearUP "
+            "ставит сетевые драйверы (WFP/LSP/TAP/WinTun); если после его включения обход всё же "
+            "перестанет работать — watchdog сам переподберёт стратегию, а GearUP можно выключить "
+            "из его трея."
         )
         gearup_warning.setWordWrap(True)
         gearup_warning.setStyleSheet("color:#b45309;")
@@ -1478,6 +1482,7 @@ class MainWindow(QMainWindow):
     def _refresh_gearup(self) -> None:
         executable = gearup.find_executable()
         if executable is not None:
+            gearup.apply_dns_overrides()
             version = gearup.installed_version()
             title = "GearUP Booster установлен"
             if version:
