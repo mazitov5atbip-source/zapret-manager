@@ -17,11 +17,11 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Flowseal'),
             StringStruct('FileDescription', 'Zapret Manager - DPI bypass strategy manager'),
-            StringStruct('FileVersion', '1.6.0.8'),
+            StringStruct('FileVersion', '1.6.0.9'),
             StringStruct('InternalName', 'ZapretManager'),
             StringStruct('OriginalFilename', 'ZapretManager.exe'),
             StringStruct('ProductName', 'Zapret Manager'),
-            StringStruct('ProductVersion', '1.6.0.8')
+            StringStruct('ProductVersion', '1.6.0.9')
           ]
         )
       ]

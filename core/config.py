@@ -30,6 +30,8 @@ class Settings:
     force_tcp: bool = False
     # Устанавливать обновления zapret с GitHub без подтверждения.
     auto_update: bool = False
+    # Автоматически обновлять hosts (блок Telegram/Discord из .service/hosts Flowseal).
+    hosts_auto_update: bool = True
     # Игровой сервер для проверки доступности: host:port (например, Minecraft).
     minecraft_server: str = ""
     # Добавлять домены rutracker в список обхода zapret.
@@ -133,6 +135,7 @@ class Config:
             "zapret_version": "",
             "last_strategy": "",
             "last_update_check": "",
+            "last_hosts_update": "",
             "telegram_proxy": "",
             "settings": Settings().to_dict(),
             "ratings": {},
@@ -154,6 +157,7 @@ class Config:
             self.data["zapret_version"] = str(raw.get("zapret_version") or "")
             self.data["last_strategy"] = str(raw.get("last_strategy") or "")
             self.data["last_update_check"] = str(raw.get("last_update_check") or "")
+            self.data["last_hosts_update"] = str(raw.get("last_hosts_update") or "")
             self.data["telegram_proxy"] = str(raw.get("telegram_proxy") or "")
             ratings = raw.get("ratings")
             self.data["ratings"] = ratings if isinstance(ratings, dict) else {}
@@ -242,6 +246,17 @@ class Config:
     def last_update_check(self, value: str) -> None:
         with self._lock:
             self.data["last_update_check"] = str(value or "")
+            self.save()
+
+    @property
+    def last_hosts_update(self) -> str:
+        with self._lock:
+            return str(self.data.get("last_hosts_update") or "")
+
+    @last_hosts_update.setter
+    def last_hosts_update(self, value: str) -> None:
+        with self._lock:
+            self.data["last_hosts_update"] = str(value or "")
             self.save()
 
     @property

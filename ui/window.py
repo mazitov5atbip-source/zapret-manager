@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import csv
 import re
+from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QUrl
@@ -41,7 +42,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import bcu, discord, gearup, netch, paths, telegram, updater
+from core import bcu, discord, flowseal_hosts, gearup, netch, paths, telegram, updater
 from core.applog import directory_size
 from core.controller import (
     STATUS_ACTIVE,
@@ -348,6 +349,7 @@ class MainWindow(QMainWindow):
         self._refresh_bcu()
         self._refresh_gearup()
         self._refresh_netch()
+        self._refresh_hosts_status()
         self._refresh_sites_menu()
 
     def _build_booster_tab(self) -> QWidget:
@@ -920,6 +922,47 @@ class MainWindow(QMainWindow):
         telegram_layout.addWidget(self.telegram_status_label)
         outer.addWidget(self.telegram_box)
 
+        hosts_box = QGroupBox("Hosts: Telegram и Discord (Flowseal)")
+        hosts_layout = QVBoxLayout(hosts_box)
+        hosts_layout.setSpacing(8)
+        hosts_note = QLabel(
+            "Приложение скачивает .service/hosts из Flowseal/zapret-discord-youtube и обновляет "
+            "блок «# ZapretManager Telegram/Discord begin … end» в "
+            "C:\\Windows\\System32\\drivers\\etc\\hosts: при запуске, ежедневно в 9:00 и по кнопке. "
+            "Нужен для веб-версии Telegram (t.me, web.telegram.org) и голосового чата Discord; "
+            "остальные записи hosts (Tailscale, GearUP и ваши) не затрагиваются."
+        )
+        hosts_note.setObjectName("footer")
+        hosts_note.setWordWrap(True)
+        hosts_layout.addWidget(hosts_note)
+
+        self.hosts_auto_check = QCheckBox(
+            "Обновлять hosts автоматически (при запуске и раз в сутки)"
+        )
+        self.hosts_auto_check.setToolTip(
+            "Проверять .service/hosts на GitHub и обновлять блок Telegram/Discord в hosts, "
+            "если он изменился. Кэш DNS сбрасывается автоматически."
+        )
+        hosts_layout.addWidget(self.hosts_auto_check)
+
+        self.hosts_status_label = QLabel("Проверка…")
+        self.hosts_status_label.setObjectName("footer")
+        self.hosts_status_label.setWordWrap(True)
+        hosts_layout.addWidget(self.hosts_status_label)
+
+        hosts_row = QHBoxLayout()
+        self.hosts_update_button = QPushButton("Обновить hosts сейчас")
+        self.hosts_update_button.setToolTip(
+            "Скачать свежий .service/hosts с GitHub и обновить блок Telegram/Discord в hosts"
+        )
+        self.hosts_source_button = QPushButton("Открыть .service/hosts")
+        self.hosts_source_button.setToolTip("Открыть исходный файл на GitHub")
+        hosts_row.addWidget(self.hosts_update_button)
+        hosts_row.addWidget(self.hosts_source_button)
+        hosts_row.addStretch(1)
+        hosts_layout.addLayout(hosts_row)
+        outer.addWidget(hosts_box)
+
         info_box = QGroupBox("Служебное")
         info_layout = QVBoxLayout(info_box)
         self.config_label = QLabel()
@@ -1015,6 +1058,7 @@ class MainWindow(QMainWindow):
         self.rutracker_switch.toggled.connect(self._update_rutracker_state)
         self.rutracker_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._mark_settings_dirty)
+        self.hosts_auto_check.toggled.connect(self._mark_settings_dirty)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
         self.youtube_ws_combo.currentIndexChanged.connect(self._mark_settings_dirty)
         self.notify_errors_check.toggled.connect(self._mark_settings_dirty)
@@ -1041,12 +1085,17 @@ class MainWindow(QMainWindow):
         )
         self.netch_cancel_button.clicked.connect(self.controller.cancel_download)
         self.youtube_proxy_check.toggled.connect(self._on_youtube_proxy_toggled)
+        self.hosts_update_button.clicked.connect(self._hosts_update_action)
+        self.hosts_source_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(flowseal_hosts.PAGE_URL))
+        )
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
         self.controller.discord_changed.connect(self._on_discord_changed)
         self.controller.gearup_changed.connect(self._on_gearup_changed)
         self.controller.netch_changed.connect(self._on_netch_changed)
+        self.controller.hosts_sync_finished.connect(self._on_hosts_sync_finished)
         self.controller.youtube_proxy_changed.connect(self._on_youtube_proxy_changed)
         self.controller.bcu_update_available.connect(self._on_bcu_update)
         self.controller.download_progress.connect(self._on_download_progress)
@@ -1085,6 +1134,7 @@ class MainWindow(QMainWindow):
             self.force_tcp_switch,
             self.rutracker_switch,
             self.auto_update_check,
+            self.hosts_auto_check,
             self.youtube_ws_combo,
             self.notify_errors_check,
             self.notify_fullscreen_check,
@@ -1109,6 +1159,7 @@ class MainWindow(QMainWindow):
             self.rutracker_switch.setChecked(settings.rutracker)
             self._update_rutracker_state(settings.rutracker)
             self.auto_update_check.setChecked(settings.auto_update)
+            self.hosts_auto_check.setChecked(settings.hosts_auto_update)
             index = self.youtube_ws_combo.findData(settings.youtube_ws)
             if index >= 0:
                 self.youtube_ws_combo.setCurrentIndex(index)
@@ -1161,6 +1212,7 @@ class MainWindow(QMainWindow):
             force_tcp=self.force_tcp_switch.isChecked(),
             rutracker=self.rutracker_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
+            hosts_auto_update=self.hosts_auto_check.isChecked(),
             youtube_ws=self.youtube_ws_combo.currentData(),
             notify_errors_only=self.notify_errors_check.isChecked(),
             notify_fullscreen=self.notify_fullscreen_check.isChecked(),
@@ -1541,6 +1593,46 @@ class MainWindow(QMainWindow):
         self.netch_button.setEnabled(False)
         self.netch_button.setText("Скачивание…")
         self.controller.install_netch()
+
+    def _refresh_hosts_status(self, data: object = None) -> None:
+        if not isinstance(data, dict):
+            data = dict(flowseal_hosts.current_status())
+            data["at"] = self.controller.config.last_hosts_update
+        if not hasattr(self, "hosts_status_label"):
+            return
+        entries = int(data.get("entries") or 0)
+        when = ""
+        raw_at = str(data.get("at") or "")
+        if raw_at:
+            try:
+                when = datetime.fromisoformat(raw_at).strftime("%d.%m.%Y %H:%M")
+            except ValueError:
+                when = raw_at
+        if entries:
+            text = (
+                f"В hosts: {entries} записей (Telegram — {int(data.get('telegram') or 0)}, "
+                f"Discord — {int(data.get('discord') or 0)}). "
+                f"Последнее обновление: {when or '—'}."
+            )
+        else:
+            text = (
+                "Блок Telegram/Discord в hosts не найден — "
+                "нажмите «Обновить hosts сейчас»."
+            )
+        error = str(data.get("error") or "")
+        if error:
+            text += f"\nПоследняя попытка не удалась: {error}"
+        self.hosts_status_label.setText(text)
+
+    def _on_hosts_sync_finished(self, data: object) -> None:
+        self.hosts_update_button.setEnabled(True)
+        self.hosts_update_button.setText("Обновить hosts сейчас")
+        self._refresh_hosts_status(data)
+
+    def _hosts_update_action(self) -> None:
+        self.hosts_update_button.setEnabled(False)
+        self.hosts_update_button.setText("Обновление…")
+        self.controller.update_hosts(True)
 
     def open_booster(self) -> None:
         self.tabs.setCurrentIndex(3)

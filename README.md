@@ -1,6 +1,6 @@
 # Zapret Manager
 
-**Версия: 1.6.0.8**
+**Версия: 1.6.0.9**
 
 Десктопное приложение для Windows: автоматически подбирает рабочую стратегию обхода DPI
 из репозитория [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube),
@@ -20,6 +20,31 @@ Discord/YouTube и переподключается при сбоях. Живё�
 `core/version.py` (`APP_VERSION`) и `version_info.txt` (свойства exe), после чего
 приложение пересобирается и переустанавливается. Версия видна в заголовке окна,
 в настройках, в трее, в логе запуска и в свойствах `ZapretManager.exe`.
+
+## Что нового в 1.6.0.9
+
+- **Автоматическое обновление hosts по Flowseal `.service/hosts`.** Приложение само
+  скачивает `https://github.com/Flowseal/zapret-discord-youtube/blob/main/.service/hosts`
+  (raw.githubusercontent.com, запасные зеркала jsDelivr и GitHub API, при недоступности —
+  локальный WARP `usque`) и обновляет в `C:\Windows\System32\drivers\etc\hosts` блок
+  `# ZapretManager Telegram/Discord begin … end` с адресами Telegram (`telegram.org`,
+  `web.telegram.org`, `t.me`, `telesco.pe` и др.) и Discord (`discord.com`,
+  `cdn.discordapp.com` и др.) — как пункт «Update Hosts File» в `service.bat`.
+- Когда обновляется: **при запуске** (если с прошлого раза прошло больше суток),
+  **ежедневно в 9:00** и **по кнопке «Обновить hosts сейчас»** в «Настройки → Hosts:
+  Telegram и Discord (Flowseal)». Перед каждой записью проверяется формат строк
+  (IP + домен, обязательны домены Telegram и Discord), делается резервная копия
+  `hosts-flowseal-*.bak` в `%LOCALAPPDATA%\ZapretManager\backup` (хранятся последние 10),
+  после изменения сбрасывается кэш DNS (`ipconfig /flushdns`). Если содержимое не
+  изменилось, файл не перезаписывается. Остальные блоки hosts (Tailscale, GearUP,
+  ваши записи) и не-UTF-8 байты сохраняются.
+- **Настройка «Обновлять hosts автоматически»** (включена по умолчанию) и строка
+  состояния: сколько записей Telegram/Discord сейчас в hosts и когда было последнее
+  обновление; кнопка «Открыть .service/hosts».
+- Если GitHub недоступен, блок hosts не портится: в лог пишется предупреждение, а
+  при ручном обновлении показывается уведомление об ошибке.
+- Добавлены автотесты `tests/test_flowseal_hosts.py` (парсинг, валидация, идемпотентность,
+  замена блока, сохранение чужих записей и не-UTF-8 байтов, резервные копии, GitHub API).
 
 ## Что нового в 1.6.0.8
 

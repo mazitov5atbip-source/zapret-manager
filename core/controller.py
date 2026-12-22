@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, gearup, netch, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
+from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, flowseal_hosts, gearup, netch, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
 from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -77,6 +77,7 @@ class Controller(QObject):
     discord_changed = pyqtSignal(bool)
     gearup_changed = pyqtSignal(bool)
     netch_changed = pyqtSignal(bool)
+    hosts_sync_finished = pyqtSignal(object)
     youtube_proxy_changed = pyqtSignal(object)
     download_progress = pyqtSignal(object)
     custom_sites_changed = pyqtSignal(object)
@@ -226,6 +227,10 @@ class Controller(QObject):
             self._log("WARN", "Приложение запущено без прав администратора — winws.exe может не стартовать")
 
         self._cancel.clear()
+        if self.config.settings.hosts_auto_update and self._hosts_sync_due():
+            self._submit(
+                "hosts-sync", lambda: self._job_update_hosts(False), dedupe=True
+            )
         self._submit("startup", self._job_startup)
         self._submit("dns", self._job_check_dns, dedupe=True)
 
@@ -407,6 +412,10 @@ class Controller(QObject):
             self._prune_winws_logs()
         if "force_tcp" in changes:
             self._submit("force-tcp", self._apply_force_tcp, dedupe=True)
+        if changes.get("hosts_auto_update") and self._hosts_sync_due():
+            self._submit(
+                "hosts-sync", lambda: self._job_update_hosts(False), dedupe=True
+            )
         return settings
 
     def add_custom_site(
@@ -562,6 +571,14 @@ class Controller(QObject):
 
     def install_netch(self) -> None:
         self._submit("netch-install", self._job_install_netch, dedupe=True)
+
+    def update_hosts(self, manual: bool = True) -> None:
+        """Обновить hosts (блок Telegram/Discord из .service/hosts Flowseal)."""
+        if manual:
+            self._log("INFO", "Hosts Telegram/Discord: обновление по Flowseal .service/hosts…")
+        self._submit(
+            "hosts-sync", lambda: self._job_update_hosts(manual), dedupe=True
+        )
 
     def cancel_download(self) -> None:
         self._download_cancel.set()
@@ -1711,6 +1728,65 @@ class Controller(QObject):
             return last.date() < now.date()
         return now - last >= timedelta(days=1)
 
+    def _hosts_sync_due(self) -> bool:
+        raw = self.config.last_hosts_update
+        if not raw:
+            return True
+        try:
+            last = datetime.fromisoformat(raw)
+        except ValueError:
+            return True
+        return datetime.now() - last >= timedelta(days=1)
+
+    def _job_update_hosts(self, manual: bool) -> None:
+        """Фоновое обновление hosts из Flowseal/zapret-discord-youtube."""
+        if self._stop.is_set():
+            return
+        try:
+            result = flowseal_hosts.sync(log=self._log)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARN", f"Hosts Telegram/Discord: не удалось обновить — {exc}")
+            status: dict[str, object] = dict(flowseal_hosts.current_status())
+            status.update(
+                {
+                    "error": str(exc),
+                    "changed": False,
+                    "at": self.config.last_hosts_update,
+                }
+            )
+            self.hosts_sync_finished.emit(status)
+            if manual:
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    f"Не удалось обновить hosts: {exc}",
+                )
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        self.config.last_hosts_update = now
+        result["at"] = now
+        self.hosts_sync_finished.emit(result)
+        summary = (
+            f"{result['entries']} записей: Telegram — {result['telegram']}, "
+            f"Discord — {result['discord']}"
+        )
+        if result.get("changed"):
+            self._log(
+                "INFO",
+                f"Hosts Telegram/Discord обновлён по Flowseal ({summary}), "
+                "кэш DNS сброшен",
+            )
+        else:
+            self._log("INFO", f"Hosts Telegram/Discord актуален ({summary})")
+        if manual:
+            self._notify(
+                "info",
+                "Zapret Manager",
+                "Hosts обновлён: " + summary
+                if result.get("changed")
+                else "Hosts уже актуален: " + summary,
+            )
+
     def _update_loop(self) -> None:
         # Проверка после запуска, если с прошлой прошло больше суток.
         if self._updates_due():
@@ -1739,6 +1815,10 @@ class Controller(QObject):
                 )
                 self._submit(
                     "manager-check", lambda: self._job_check_manager(False), dedupe=False
+                )
+            if self.config.settings.hosts_auto_update:
+                self._submit(
+                    "hosts-sync", lambda: self._job_update_hosts(False), dedupe=False
                 )
 
     def _job_check_updates(self, manual: bool) -> None:
