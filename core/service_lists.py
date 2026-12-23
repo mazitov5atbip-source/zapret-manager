@@ -245,6 +245,67 @@ def ensure_service_domains(root: Path, domains: tuple[str, ...] = SERVICE_DOMAIN
         return f"Не удалось обновить list-general-user.txt: {exc}"
 
 
+def cleanup_general_user(root: Path) -> str | None:
+    """Убирает дубли строк и шаблонный домен из list-general-user.txt."""
+    path = root / "lists" / "list-general-user.txt"
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+    lines = text.splitlines()
+    real_domains = [
+        line.strip().lower()
+        for line in lines
+        if line.strip()
+        and not line.strip().startswith("#")
+        and line.strip().lower() != "domain.example.abc"
+    ]
+    drop_placeholder = bool(real_domains)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    removed_dups = 0
+    removed_placeholder = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if cleaned and cleaned[-1] == "":
+                continue
+            cleaned.append("")
+            continue
+        if stripped.startswith("#"):
+            key = "#" + stripped.lower()
+            if key in seen:
+                removed_dups += 1
+                continue
+            seen.add(key)
+            cleaned.append(line.rstrip())
+            continue
+        low = stripped.lower()
+        if drop_placeholder and low == "domain.example.abc":
+            removed_placeholder += 1
+            continue
+        if low in seen:
+            removed_dups += 1
+            continue
+        seen.add(low)
+        cleaned.append(stripped)
+    new_text = "\n".join(cleaned).strip("\n") + "\n"
+    if new_text == text or new_text == text.replace("\r\n", "\n"):
+        return None
+    try:
+        path.write_text(new_text, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        return f"list-general-user.txt: не удалось очистить: {exc}"
+    parts: list[str] = []
+    if removed_dups:
+        parts.append(f"дублей строк: {removed_dups}")
+    if removed_placeholder:
+        parts.append("убран шаблонный domain.example.abc")
+    return "list-general-user.txt очищен (" + ", ".join(parts) + ")"
+
+
 def ensure_exclude_domains(
     root: Path, domains: tuple[str, ...] = SAFE_EXCLUDE_DOMAINS
 ) -> str | None:

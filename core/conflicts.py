@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import re
 import subprocess
+import time
 
 from .winws import list_processes
 
@@ -82,6 +83,52 @@ def detect() -> list[tuple[str, str]]:
                 seen.add(message)
                 messages.append(("warn", message))
     return messages
+
+
+def rust_manager_pids() -> list[int]:
+    """PID запущенного Zapret Manager RS (Rust-версии), если она работает."""
+    return [
+        item.pid
+        for item in list_processes()
+        if item.name.lower() in ("zapretmanagerrs.exe", "zapretmanagerrs")
+    ]
+
+
+def stop_rust_manager(log=None) -> bool:
+    """Закрывает Zapret Manager RS по точному имени образа (без regex)."""
+    pids = rust_manager_pids()
+    if not pids:
+        return True
+    if log:
+        log(
+            "INFO",
+            "Закрываю Zapret Manager RS (PID "
+            + ", ".join(str(pid) for pid in pids)
+            + ") для передачи управления Python-версии…",
+        )
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", "ZapretManagerRS.exe"],
+            capture_output=True,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for _ in range(20):
+        if not rust_manager_pids():
+            break
+        time.sleep(0.2)
+    ok = not rust_manager_pids()
+    if log:
+        log(
+            "INFO" if ok else "WARN",
+            "Zapret Manager RS закрыт"
+            if ok
+            else "Не удалось закрыть Zapret Manager RS (нужны права администратора?)",
+        )
+    return ok
 
 
 def is_fullscreen() -> bool:

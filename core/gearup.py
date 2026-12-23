@@ -78,7 +78,50 @@ UNINSTALL_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GearUPBoos
 CREATE_NO_WINDOW = 0x08000000
 MIN_INSTALLER_SIZE = 20_000_000
 
+# Домены GearUP, которые не должны попадать в обход zapret: они работают через
+# стабильные адреса в hosts, а Fake TLS/desync может ломать их TLS.
+GEARUP_DOMAIN_SUFFIXES: tuple[str, ...] = (
+    "gearupbooster.com",
+    "gearupportal.com",
+    "guinfra.com",
+)
+# Сетевые драйверы/службы GearUP (WFP, TAP, WinTun, фильтр пакетов).
+GEARUP_DRIVER_NAMES: frozenset[str] = frozenset(
+    {
+        "gunetfilter",
+        "hostpacket",
+        "lanplaywfp",
+        "nwwfp",
+        "nw_tap_0909",
+        "nw_tap_0921",
+        "08x",
+    }
+)
+_GEARUP_DRIVER_FILES: tuple[str, ...] = (
+    "gunetfilter.sys",
+    "hostpacket.sys",
+    "lanplaywfp.sys",
+    "nwwfp.sys",
+    "nw_tap_0909.sys",
+    "nw_tap_0921.sys",
+    "08x.sys",
+    "tap0901.sys",
+    "wintun.sys",
+    "wintun-amd64.sys",
+)
+
 _EXE_NAMES = ("launcher.exe", "gearup_booster.exe")
+
+
+def is_gearup_domain(domain: str) -> bool:
+    """True, если домен относится к GearUP (его нельзя добавлять в обход)."""
+    value = str(domain or "").strip().lower().lstrip("^!").rstrip(".")
+    if not value:
+        return False
+    return any(
+        value == suffix or value.endswith("." + suffix)
+        for suffix in GEARUP_DOMAIN_SUFFIXES
+    )
 
 
 class GearUpError(RuntimeError):
@@ -353,6 +396,127 @@ def _process_running(name: str) -> bool:
         return name.lower().encode() in out.stdout.lower().replace(b"\x00", b"")
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _lsp_gearup_present() -> bool:
+    """Ищет записи GearUP в каталоге Winsock LSP (Protocol_Catalog9)."""
+    if os.name != "nt":
+        return False
+    import winreg
+
+    base = (
+        r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters"
+        r"\Protocol_Catalog9\Catalog_Entries"
+    )
+
+    def scan_key(key) -> bool:
+        index = 0
+        while True:
+            try:
+                _name, value, _kind = winreg.EnumValue(key, index)
+            except OSError:
+                break
+            index += 1
+            if isinstance(value, (bytes, bytearray)):
+                low = bytes(value).lower()
+                if b"gearup" in low or b"gunet" in low or b"host_dp" in low:
+                    return True
+        return False
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, winreg.KEY_READ) as key:
+            if scan_key(key):
+                return True
+            index = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                index += 1
+                try:
+                    with winreg.OpenKey(key, sub, 0, winreg.KEY_READ) as child:
+                        if scan_key(child):
+                            return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def network_drivers() -> list[dict[str, str]]:
+    """Установленные сетевые драйверы/службы GearUP: WFP, TAP, WinTun, LSP.
+
+    Возвращает список словарей ``{"name", "state", "path"}``. Учитываются только
+    службы с именами/файлами GearUP (или путь внутри папки GearUP), чтобы не
+    путать сторонний WinTun/TAP (например, от Netch) с драйверами GearUP.
+    """
+    result: list[dict[str, str]] = []
+    if os.name != "nt":
+        return result
+    import winreg
+
+    from .winws import service_state
+
+    executable = find_executable()
+    gear_dir = str(executable.parent).lower() if executable is not None else ""
+    base = r"SYSTEM\CurrentControlSet\Services"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base, 0, winreg.KEY_READ) as root:
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                low = name.lower()
+                try:
+                    with winreg.OpenKey(root, name, 0, winreg.KEY_READ) as key:
+                        def value(field: str) -> str:
+                            try:
+                                return str(winreg.QueryValueEx(key, field)[0] or "")
+                            except OSError:
+                                return ""
+
+                        image = value("ImagePath")
+                        display = value("DisplayName")
+                except OSError:
+                    continue
+                haystack = f"{image} {display}".lower()
+                image_low = image.lower()
+                is_gear = (
+                    low in GEARUP_DRIVER_NAMES
+                    or (gear_dir and gear_dir in haystack)
+                    or any(fn in image_low for fn in _GEARUP_DRIVER_FILES if fn not in ("tap0901.sys", "wintun.sys", "wintun-amd64.sys"))
+                )
+                if not is_gear and (
+                    "tap0901" in low or "wintun" in low
+                ) and ("gearup" in haystack or "gunet" in haystack):
+                    is_gear = True
+                if not is_gear:
+                    continue
+                running = service_state(name) == 4
+                result.append(
+                    {
+                        "name": name,
+                        "state": "running" if running else "stopped",
+                        "path": image or display,
+                    }
+                )
+    except OSError:
+        pass
+    if _lsp_gearup_present():
+        result.append(
+            {
+                "name": "GearUP LSP",
+                "state": "installed",
+                "path": "Winsock LSP catalog",
+            }
+        )
+    result.sort(key=lambda item: item["name"].lower())
+    return result
 
 
 def launch() -> subprocess.Popen[bytes] | None:

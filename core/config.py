@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import dpapi
+
 
 @dataclass
 class Settings:
@@ -32,6 +34,8 @@ class Settings:
     auto_update: bool = False
     # Автоматически обновлять hosts (блок Telegram/Discord из .service/hosts Flowseal).
     hosts_auto_update: bool = True
+    # Автоматически обновлять IPSet-список (lists/ipset-all.txt) из Flowseal.
+    ipset_auto_update: bool = True
     # Игровой сервер для проверки доступности: host:port (например, Minecraft).
     minecraft_server: str = ""
     # Добавлять домены rutracker в список обхода zapret.
@@ -40,6 +44,8 @@ class Settings:
     custom_sites: list[str] = field(default_factory=list)
     # Сайты, которые нужно исключить из обхода zapret.
     excluded_sites: list[str] = field(default_factory=list)
+    # Сайты из «Моих адресов», для которых отключён мониторинг доступности.
+    no_probe_sites: list[str] = field(default_factory=list)
     # Логи: уровень записи, срок хранения, размеры.
     log_level: str = "INFO"
     log_keep_days: int = 14
@@ -105,6 +111,14 @@ class Settings:
                 excluded_seen.add(text)
                 excluded.append(text)
         self.excluded_sites = excluded
+        no_probe: list[str] = []
+        no_probe_seen: set[str] = set()
+        for item in self.no_probe_sites if isinstance(self.no_probe_sites, list) else []:
+            text = str(item).strip().lower().rstrip(".")
+            if text and text not in no_probe_seen:
+                no_probe_seen.add(text)
+                no_probe.append(text)
+        self.no_probe_sites = no_probe
         level = str(self.log_level or "INFO").upper()
         self.log_level = level if level in ("DEBUG", "INFO", "WARN", "ERROR") else "INFO"
         self.log_keep_days = max(1, min(365, int(self.log_keep_days)))
@@ -136,6 +150,7 @@ class Config:
             "last_strategy": "",
             "last_update_check": "",
             "last_hosts_update": "",
+            "last_ipset_update": "",
             "telegram_proxy": "",
             "settings": Settings().to_dict(),
             "ratings": {},
@@ -144,6 +159,7 @@ class Config:
 
     # ------------------------------------------------------------------ load
     def load(self) -> None:
+        migrated_proxy = False
         with self._lock:
             if not self.path.is_file():
                 return
@@ -158,10 +174,20 @@ class Config:
             self.data["last_strategy"] = str(raw.get("last_strategy") or "")
             self.data["last_update_check"] = str(raw.get("last_update_check") or "")
             self.data["last_hosts_update"] = str(raw.get("last_hosts_update") or "")
-            self.data["telegram_proxy"] = str(raw.get("telegram_proxy") or "")
+            self.data["last_ipset_update"] = str(raw.get("last_ipset_update") or "")
+            stored_proxy = str(raw.get("telegram_proxy") or "")
+            if stored_proxy and not stored_proxy.startswith(dpapi.PREFIX):
+                try:
+                    stored_proxy = dpapi.protect(stored_proxy)
+                    migrated_proxy = True
+                except OSError:
+                    pass
+            self.data["telegram_proxy"] = stored_proxy
             ratings = raw.get("ratings")
             self.data["ratings"] = ratings if isinstance(ratings, dict) else {}
             self.data["settings"] = Settings.from_dict(raw.get("settings")).to_dict()
+        if migrated_proxy:
+            self.save()
 
     # ------------------------------------------------------------------ save
     def save(self) -> None:
@@ -260,14 +286,39 @@ class Config:
             self.save()
 
     @property
+    def last_ipset_update(self) -> str:
+        with self._lock:
+            return str(self.data.get("last_ipset_update") or "")
+
+    @last_ipset_update.setter
+    def last_ipset_update(self, value: str) -> None:
+        with self._lock:
+            self.data["last_ipset_update"] = str(value or "")
+            self.save()
+
+    @property
     def telegram_proxy(self) -> str:
         with self._lock:
-            return str(self.data.get("telegram_proxy") or "")
+            stored = str(self.data.get("telegram_proxy") or "")
+        if not stored:
+            return ""
+        try:
+            return dpapi.unprotect(stored)
+        except Exception:  # noqa: BLE001
+            return ""
 
     @telegram_proxy.setter
     def telegram_proxy(self, value: str) -> None:
+        text = str(value or "").strip()
+        if not text:
+            stored = ""
+        else:
+            try:
+                stored = dpapi.protect(text)
+            except OSError:
+                stored = text
         with self._lock:
-            self.data["telegram_proxy"] = str(value or "").strip()
+            self.data["telegram_proxy"] = stored
             self.save()
 
     @property

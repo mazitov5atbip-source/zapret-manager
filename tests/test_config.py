@@ -32,3 +32,35 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     loaded = Config(path)
     assert loaded.settings.custom_sites == ["example.com"]
     assert loaded.settings.rutracker is True
+
+
+def test_settings_normalize_no_probe_sites() -> None:
+    settings = Settings.from_dict(
+        {"no_probe_sites": ["Bagg102.ru", "bagg102.ru.", "bad.example."]}
+    )
+    assert settings.no_probe_sites == ["bagg102.ru", "bad.example"]
+    assert Settings().hosts_auto_update is True
+    assert Settings().ipset_auto_update is True
+
+
+def test_telegram_proxy_is_encrypted_with_dpapi(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    secret = "tg://proxy?server=proxy.example&port=443&secret=SUPERSECRET123"
+    config = Config(path)
+    config.telegram_proxy = secret
+    raw = path.read_text(encoding="utf-8")
+    assert "SUPERSECRET123" not in raw
+    assert "dpapi:" in raw
+    loaded = Config(path)
+    assert loaded.telegram_proxy == secret
+    assert loaded.data["telegram_proxy"].startswith("dpapi:")
+
+
+def test_legacy_plaintext_telegram_proxy_is_migrated(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_text('{"telegram_proxy": "legacy-secret-value"}', encoding="utf-8")
+    config = Config(path)
+    assert config.telegram_proxy == "legacy-secret-value"
+    raw = path.read_text(encoding="utf-8")
+    assert "legacy-secret-value" not in raw
+    assert "dpapi:" in raw

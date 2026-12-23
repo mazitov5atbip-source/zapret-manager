@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, flowseal_hosts, gearup, netch, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
+from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, flowseal_hosts, gearup, ipset_sync, netch, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
 from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -78,6 +78,8 @@ class Controller(QObject):
     gearup_changed = pyqtSignal(bool)
     netch_changed = pyqtSignal(bool)
     hosts_sync_finished = pyqtSignal(object)
+    ipset_sync_finished = pyqtSignal(object)
+    gearup_drivers_changed = pyqtSignal(object)
     youtube_proxy_changed = pyqtSignal(object)
     download_progress = pyqtSignal(object)
     custom_sites_changed = pyqtSignal(object)
@@ -133,6 +135,11 @@ class Controller(QObject):
         self.latest_release: updater.ReleaseInfo | None = None
         self.manager_release: selfupdate.ManagerRelease | None = None
         self._update_thread: threading.Thread | None = None
+        self._missing_notified: set[str] = set()
+        self._site_last_fail: dict[str, str] = {}
+        self._rust_yield_started = False
+        self._last_gearup_driver_check = 0.0
+        self._gearup_drivers_seen: tuple[str, ...] | None = None
 
         if root is not None and not self.config.zapret_version:
             detected = updater.detect_local_version(root)
@@ -226,10 +233,32 @@ class Controller(QObject):
         if not paths.is_admin():
             self._log("WARN", "Приложение запущено без прав администратора — winws.exe может не стартовать")
 
+        if conflicts.rust_manager_pids():
+            self._log(
+                "WARN",
+                "Обнаружен Zapret Manager RS — закрываю его и передаю управление Python-версии",
+            )
+            if conflicts.stop_rust_manager(self._log):
+                self._notify(
+                    "info",
+                    "Zapret Manager",
+                    "Zapret Manager RS закрыт — управление у Python-версии",
+                )
+            else:
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    "Не удалось закрыть Zapret Manager RS — два менеджера могут конфликтовать",
+                )
+
         self._cancel.clear()
         if self.config.settings.hosts_auto_update and self._hosts_sync_due():
             self._submit(
                 "hosts-sync", lambda: self._job_update_hosts(False), dedupe=True
+            )
+        if self.config.settings.ipset_auto_update and self._ipset_sync_due():
+            self._submit(
+                "ipset-sync", lambda: self._job_update_ipset(False), dedupe=True
             )
         self._submit("startup", self._job_startup)
         self._submit("dns", self._job_check_dns, dedupe=True)
@@ -365,6 +394,23 @@ class Controller(QObject):
         self._submit("stop", self._job_stop, dedupe=False)
 
     def update_settings(self, **changes: Any) -> Settings:
+        if "custom_sites" in changes and isinstance(changes["custom_sites"], (list, tuple)):
+            blocked_gear = [
+                str(item)
+                for item in changes["custom_sites"]
+                if gearup.is_gearup_domain(str(item))
+            ]
+            if blocked_gear:
+                changes["custom_sites"] = [
+                    item
+                    for item in changes["custom_sites"]
+                    if not gearup.is_gearup_domain(str(item))
+                ]
+                self._log(
+                    "WARN",
+                    "Домены GearUP нельзя добавлять в обход zapret — убраны: "
+                    + ", ".join(blocked_gear),
+                )
         settings = self.config.update_settings(**changes)
         self._log("INFO", "Настройки сохранены")
         if "excluded_sites" in changes:
@@ -416,6 +462,10 @@ class Controller(QObject):
             self._submit(
                 "hosts-sync", lambda: self._job_update_hosts(False), dedupe=True
             )
+        if changes.get("ipset_auto_update") and self._ipset_sync_due():
+            self._submit(
+                "ipset-sync", lambda: self._job_update_ipset(False), dedupe=True
+            )
         return settings
 
     def add_custom_site(
@@ -440,6 +490,12 @@ class Controller(QObject):
                 bypass.remove(domain)
             excluded.append(domain)
         else:
+            if gearup.is_gearup_domain(domain):
+                return False, (
+                    f"Домен {domain} относится к GearUP Booster — он не добавляется "
+                    "в обход zapret: GearUP работает через стабильные адреса в hosts, "
+                    "а обход может ломать его TLS."
+                )
             if domain in bypass:
                 return False, f"Домен уже добавлен: {domain}"
             if domain in excluded:
@@ -473,9 +529,14 @@ class Controller(QObject):
         if domain not in target:
             return False, f"Домен не найден: {domain}"
         target.remove(domain)
+        no_probe = [
+            site for site in self.config.settings.no_probe_sites if site != domain
+        ]
         self.config.update_settings(
-            custom_sites=bypass, excluded_sites=excluded
+            custom_sites=bypass, excluded_sites=excluded, no_probe_sites=no_probe
         )
+        self._site_last_fail.pop(domain, None)
+        self.site_status.pop(domain, None)
         if self.root is not None:
             message = service_lists.set_custom_sites(self.root, bypass)
             if message:
@@ -487,6 +548,7 @@ class Controller(QObject):
             self._submit("switch", self._job_reconnect, dedupe=True)
         self._log("INFO", f"Удалён сайт: {domain}")
         self.custom_sites_changed.emit(bypass)
+        self.site_status_changed.emit(dict(self.site_status))
         return True, domain
 
     def set_minecraft_server(self, value: str) -> tuple[bool, str]:
@@ -578,6 +640,14 @@ class Controller(QObject):
             self._log("INFO", "Hosts Telegram/Discord: обновление по Flowseal .service/hosts…")
         self._submit(
             "hosts-sync", lambda: self._job_update_hosts(manual), dedupe=True
+        )
+
+    def update_ipset(self, manual: bool = True) -> None:
+        """Обновить IPSet-список (lists/ipset-all.txt) из Flowseal."""
+        if manual:
+            self._log("INFO", "IPSet: обновление списка по Flowseal .service/ipset-service.txt…")
+        self._submit(
+            "ipset-sync", lambda: self._job_update_ipset(manual), dedupe=True
         )
 
     def cancel_download(self) -> None:
@@ -1151,11 +1221,30 @@ class Controller(QObject):
         if report is None:
             return []
         missing = report.missing_services()
-        # Если в Telegram настроен прокси, прямой пробник всё равно не пройдёт —
-        # не показываем это как «недоступно».
+        # Если в Telegram настроен прокси, прямой MTProto-пробник всё равно
+        # не пройдёт — не показываем это как «недоступно».
         if self.config.telegram_proxy:
-            missing = [name for name in missing if name != "Telegram"]
+            missing = [name for name in missing if name != "Telegram MTProto"]
         return missing
+
+    def _missing_hints(self, missing: list[str]) -> str:
+        hints: list[str] = []
+        for name in missing:
+            if name == "Telegram MTProto":
+                hints.append(
+                    "Telegram MTProto (десктоп) — нужен VPN или MTProto/SOCKS-прокси "
+                    "(Настройки → Telegram)"
+                )
+            elif name == "Telegram Web":
+                hints.append(
+                    "Telegram Web — проверьте hosts для Telegram (Настройки → Hosts)"
+                )
+            elif name in ("WhatsApp", "Instagram"):
+                hints.append(
+                    f"{name} — попробуйте другую стратегию или VPN "
+                    "(Настройки → дополнительные сервисы)"
+                )
+        return "; ".join(dict.fromkeys(hints)) or "попробуйте другую стратегию"
 
     def _service_note(self, report: probes.Report | None) -> str:
         missing = self._missing_services(report)
@@ -1183,14 +1272,26 @@ class Controller(QObject):
         if report is not None:
             missing = self._missing_services(report)
             detail = f"Discord и YouTube доступны · {report.summary()}{self._service_note(report)}"
-            if missing:
-                hint = "нужен VPN или MTProto/SOCKS-прокси (Настройки → Telegram)"
-                if "Telegram" in missing and not self.config.settings.ipset_mode:
-                    hint = (
-                        "включите IPSet-режим; если не поможет — нужен VPN/прокси "
-                        "(Настройки → Telegram)"
+            recovered = [name for name in self._missing_notified if name not in missing]
+            for name in recovered:
+                self._missing_notified.discard(name)
+                self._log("INFO", f"Сервис снова доступен: {name}")
+            new_missing = [name for name in missing if name not in self._missing_notified]
+            if new_missing:
+                if "Telegram MTProto" in new_missing and not self.config.settings.ipset_mode:
+                    hint_note = (
+                        "Telegram MTProto: можно включить IPSet-режим, иначе нужен "
+                        "VPN/MTProto-прокси (Настройки → Telegram)"
                     )
-                self._log("WARN", "Недоступны: " + ", ".join(missing) + " — " + hint)
+                else:
+                    hint_note = ""
+                hints = self._missing_hints(new_missing)
+                if hint_note:
+                    hints = hint_note + ("; " + hints if hints and hints != "попробуйте другую стратегию" else "")
+                self._log("WARN", "Недоступны: " + ", ".join(new_missing) + " — " + hints)
+                self._missing_notified.update(new_missing)
+            elif missing:
+                self._log("DEBUG", "Недоступны (без изменений): " + ", ".join(missing))
             self._publish_services(report)
         self._set_status(STATUS_ACTIVE, detail)
 
@@ -1272,6 +1373,20 @@ class Controller(QObject):
         if self.root is None:
             return
         settings = self.config.settings
+        blocked_gear = [
+            d for d in settings.custom_sites if gearup.is_gearup_domain(d)
+        ]
+        if blocked_gear:
+            allowed_sites = [
+                d for d in settings.custom_sites if d not in blocked_gear
+            ]
+            self.config.update_settings(custom_sites=allowed_sites)
+            self._log(
+                "WARN",
+                "Из обхода убраны домены GearUP (работают через hosts): "
+                + ", ".join(blocked_gear),
+            )
+            settings = self.config.settings
         if settings.extra_services:
             message = service_lists.ensure_service_domains(self.root)
             if message:
@@ -1319,6 +1434,9 @@ class Controller(QObject):
         if message:
             self._log("WARN", message)
         for message in service_lists.ensure_required_domains(self.root):
+            self._log("INFO", message)
+        message = service_lists.cleanup_general_user(self.root)
+        if message:
             self._log("INFO", message)
 
     def _apply_force_tcp(self) -> None:
@@ -1380,21 +1498,72 @@ class Controller(QObject):
     def check_sites(self) -> None:
         self._submit("sites-check", self._job_check_sites, dedupe=True)
 
+    def set_site_probe_enabled(self, domain: str, enabled: bool) -> None:
+        """Включает/отключает мониторинг доступности конкретного сайта."""
+        site = str(domain or "").strip().lower()
+        if not site:
+            return
+        current = list(self.config.settings.no_probe_sites)
+        if enabled:
+            if site in current:
+                current.remove(site)
+        elif site not in current:
+            current.append(site)
+        self.config.update_settings(no_probe_sites=current)
+        self._log(
+            "INFO",
+            f"Мониторинг сайта {site}: " + ("включён" if enabled else "отключён"),
+        )
+        if not enabled:
+            self._site_last_fail.pop(site, None)
+            self.site_status.pop(site, None)
+            self.site_status_changed.emit(dict(self.site_status))
+        else:
+            self._submit("sites-check", self._job_check_sites, dedupe=True)
+
     def _job_check_sites(self) -> None:
         settings = self.config.settings
-        addresses = list(settings.custom_sites) + list(settings.excluded_sites)
+        disabled = set(settings.no_probe_sites)
+        addresses = [
+            site
+            for site in list(settings.custom_sites) + list(settings.excluded_sites)
+            if site not in disabled
+        ]
         if not addresses:
             self.site_status = {}
             self.site_status_changed.emit({})
             self._last_site_check = time.monotonic()
             return
         statuses: dict[str, dict[str, Any]] = {}
-        timeout = min(10.0, max(3.0, settings.request_timeout + 2.0))
+        timeout = min(7.0, max(2.5, settings.request_timeout))
         for domain in addresses:
-            ok, ms, detail = probes.check_site(domain, timeout)
-            statuses[domain] = {"ok": ok, "ms": ms, "detail": detail}
+            ok, ms, detail, category = probes.check_site(domain, timeout, attempts=2)
+            statuses[domain] = {
+                "ok": ok,
+                "ms": ms,
+                "detail": detail,
+                "category": category,
+            }
             if not ok:
-                self._log("WARN", f"Сайт {domain}: недоступен — {detail}")
+                key = f"{category}:{detail}"
+                if self._site_last_fail.get(domain) != key:
+                    self._log(
+                        "WARN",
+                        f"Сайт {domain}: недоступен — {detail} [{category}]",
+                    )
+                    self._site_last_fail[domain] = key
+                else:
+                    self._log(
+                        "DEBUG",
+                        f"Сайт {domain}: по-прежнему недоступен — {detail}",
+                    )
+            elif domain in self._site_last_fail:
+                self._site_last_fail.pop(domain, None)
+                ms_text = f" ({ms:.0f} мс)" if ms is not None else ""
+                self._log("INFO", f"Сайт {domain}: снова доступен{ms_text} [{detail}]")
+        for domain in list(self._site_last_fail):
+            if domain not in statuses:
+                self._site_last_fail.pop(domain, None)
         self.site_status = statuses
         self._last_site_check = time.monotonic()
         self.site_status_changed.emit(statuses)
@@ -1787,6 +1956,78 @@ class Controller(QObject):
                 else "Hosts уже актуален: " + summary,
             )
 
+    def _ipset_sync_due(self) -> bool:
+        raw = self.config.last_ipset_update
+        if not raw:
+            return True
+        try:
+            last = datetime.fromisoformat(raw)
+        except ValueError:
+            return True
+        return datetime.now() - last >= timedelta(days=1)
+
+    def _job_update_ipset(self, manual: bool) -> None:
+        """Фоновое обновление lists/ipset-all.txt из Flowseal .service/ipset-service.txt."""
+        if self.root is None or self._stop.is_set():
+            return
+        try:
+            result = ipset_sync.sync(self.root, timeout=20.0, log=self._log)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARN", f"IPSet: не удалось обновить — {exc}")
+            status: dict[str, object] = dict(ipset_sync.current_status(self.root))
+            status.update(
+                {
+                    "error": str(exc),
+                    "changed": False,
+                    "at": self.config.last_ipset_update,
+                }
+            )
+            self.ipset_sync_finished.emit(status)
+            if manual:
+                self._notify(
+                    "warning",
+                    "Zapret Manager",
+                    f"Не удалось обновить IPSet: {exc}",
+                )
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        self.config.last_ipset_update = now
+        result["at"] = now
+        self.ipset_sync_finished.emit(result)
+        mode = str(result.get("mode") or "?")
+        entries = int(result.get("entries") or 0)
+        if result.get("changed"):
+            self._log(
+                "INFO",
+                f"IPSet: список обновлён по Flowseal ({entries} подсетей), "
+                f"режим сохранён: {mode}",
+            )
+            if mode == "loaded" and self.current is not None:
+                self._log(
+                    "INFO",
+                    "IPSet: новые адреса применятся при следующем перезапуске стратегии",
+                )
+        else:
+            self._log(
+                "INFO",
+                f"IPSet: список актуален ({entries} подсетей, режим {mode})",
+            )
+        if manual:
+            mode_note = ""
+            if mode == "none":
+                mode_note = " (режим none — свежий список сохранён в ipset-all.txt.backup)"
+            elif mode == "any":
+                mode_note = " (режим any — свежий список сохранён в ipset-all.txt.backup)"
+            self._notify(
+                "info",
+                "Zapret Manager",
+                (
+                    f"IPSet обновлён: {entries} подсетей{mode_note}"
+                    if result.get("changed")
+                    else f"IPSet уже актуален: {entries} подсетей{mode_note}"
+                ),
+            )
+
     def _update_loop(self) -> None:
         # Проверка после запуска, если с прошлой прошло больше суток.
         if self._updates_due():
@@ -1819,6 +2060,10 @@ class Controller(QObject):
             if self.config.settings.hosts_auto_update:
                 self._submit(
                     "hosts-sync", lambda: self._job_update_hosts(False), dedupe=False
+                )
+            if self.config.settings.ipset_auto_update:
+                self._submit(
+                    "ipset-sync", lambda: self._job_update_ipset(False), dedupe=False
                 )
 
     def _job_check_updates(self, manual: bool) -> None:
@@ -1873,6 +2118,25 @@ class Controller(QObject):
                 f"Обновлений нет: zapret {release.tag} — последняя версия",
             )
 
+    def _backup_config(self, tag: str) -> None:
+        """Копирует config.json в backup перед обновлением zapret/менеджера."""
+        try:
+            backup_dir = paths.data_dir() / "backup"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_") or "update"
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            target = backup_dir / f"config-before-{safe}-{stamp}.json"
+            if self.config.path.is_file():
+                shutil.copy2(self.config.path, target)
+                for stale in sorted(backup_dir.glob("config-before-*.json"))[:-10]:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+                self._log("INFO", f"Сохранён бэкап config.json: {target.name}")
+        except OSError as exc:
+            self._log("WARN", f"Не удалось сохранить бэкап config.json: {exc}")
+
     def _job_install_update(
         self, tag: str | None = None, benchmark: bool = True
     ) -> bool:
@@ -1890,6 +2154,7 @@ class Controller(QObject):
             self._log("INFO", f"Обновление не требуется: установлена {self.zapret_version}")
             return True
 
+        self._backup_config(f"zapret-{release.tag}")
         self._cancel.clear()
         self._set_status(STATUS_TESTING, f"Обновление zapret до {release.tag}…")
         self._log("INFO", f"Обновление zapret до {release.tag}: останавливаю winws")
@@ -2016,6 +2281,7 @@ class Controller(QObject):
                 "Самообновление работает только для установленного exe",
             )
             return
+        self._backup_config(f"manager-{release.tag}")
         destination = (
             paths.data_dir() / "updates" / f"ZapretManager-{release.tag}.exe"
         )
@@ -2032,10 +2298,87 @@ class Controller(QObject):
         self.quit_requested.emit()
 
     # ---------------------------------------------------------------- watchdog
+    def _check_gearup_drivers(self) -> None:
+        """Отслеживает появление сетевых драйверов GearUP и предупреждает о них."""
+        try:
+            drivers = gearup.network_drivers()
+        except Exception:  # noqa: BLE001
+            return
+        names = tuple(sorted({str(item.get("name") or "") for item in drivers}))
+        names = tuple(name for name in names if name)
+        if self._gearup_drivers_seen is None:
+            self._gearup_drivers_seen = names
+            return
+        new = [name for name in names if name not in self._gearup_drivers_seen]
+        gone = [name for name in self._gearup_drivers_seen if name not in names]
+        if not new and not gone:
+            return
+        self._gearup_drivers_seen = names
+        if new:
+            self._log(
+                "WARN",
+                "GearUP: обнаружены сетевые драйверы ("
+                + ", ".join(new)
+                + ") — возможен конфликт с zapret; watchdog переподберёт стратегию при сбоях",
+            )
+            self._notify(
+                "warning",
+                "Zapret Manager",
+                "GearUP установил сетевые драйверы: "
+                + ", ".join(new)
+                + ". Возможен конфликт с обходом — следите за статусом.",
+            )
+        if gone:
+            self._log(
+                "INFO",
+                "GearUP: сетевые драйверы сняты/удалены: " + ", ".join(gone),
+            )
+        self.gearup_drivers_changed.emit(list(drivers))
+
+    def _yield_to_rust(self) -> None:
+        """Корректно передаёт управление Zapret Manager RS и завершает Python-версию."""
+        if self._rust_yield_started:
+            return
+        self._rust_yield_started = True
+        self._log(
+            "WARN",
+            "Обнаружен Zapret Manager RS — останавливаю Python-версию и передаю управление "
+            "(winws, QUIC и PAC/прокси будут сняты)",
+        )
+        self._notify(
+            "info",
+            "Zapret Manager",
+            "Запущен Zapret Manager RS — Python-версия передаёт управление и закрывается",
+        )
+        try:
+            self._cancel.set()
+            self.winws.kill_all("передача управления Zapret Manager RS")
+            quic_block.apply(False, None)
+            youtube_proxy.deactivate(None)
+        except Exception as exc:  # noqa: BLE001
+            self._log("WARN", f"Передача управления: ошибка очистки — {exc}")
+        try:
+            self.youtube_proxy_status = youtube_proxy.status()
+            self.youtube_proxy_changed.emit(self.youtube_proxy_status)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._set_status(STATUS_STOPPED, "Управление передано Zapret Manager RS")
+        except Exception:  # noqa: BLE001
+            pass
+        self.quit_requested.emit()
+
     def _watchdog_loop(self) -> None:
         while not self._stop.wait(2.0):
             if self._stop.is_set():
                 break
+            if not self._rust_yield_started and conflicts.rust_manager_pids():
+                self._yield_to_rust()
+                break
+            driver_now = time.monotonic()
+            if driver_now - self._last_gearup_driver_check >= 10:
+                self._last_gearup_driver_check = driver_now
+                self._check_gearup_drivers()
             proxy_now = time.monotonic()
             if (
                 self.config.settings.youtube_proxy_enabled

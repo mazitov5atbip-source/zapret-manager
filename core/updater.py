@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from . import flowseal_fetch
 from .version import APP_VERSION
 
 OWNER = "Flowseal"
@@ -107,31 +108,7 @@ def _tag_from_redirect(timeout: float) -> str:
     raise UpdaterError("Не удалось определить последнюю версию на GitHub")
 
 
-def fetch_latest(timeout: float = 12.0) -> ReleaseInfo:
-    """Возвращает последний релиз. Бросает UpdaterError при сетевой ошибке."""
-    request = urllib.request.Request(
-        API_URL,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "application/vnd.github+json",
-        },
-    )
-    try:
-        with _open(request, timeout) as response:
-            data = json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        if exc.code in (403, 429):
-            # Лимит GitHub API — пробуем узнать тег по редиректу.
-            tag = _tag_from_redirect(timeout)
-            return ReleaseInfo(
-                tag=tag,
-                page_url=f"https://github.com/{OWNER}/{REPO}/releases/tag/{tag}",
-                zip_url=CODELOAD_URL.format(tag=tag),
-            )
-        raise UpdaterError(f"GitHub API: HTTP {exc.code}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise UpdaterError(f"Не удалось проверить обновления: {exc}") from exc
-
+def _release_from_api(data: dict) -> ReleaseInfo:
     tag = str(data.get("tag_name") or "").strip()
     if not tag:
         raise UpdaterError("В ответе GitHub нет tag_name")
@@ -158,13 +135,87 @@ def fetch_latest(timeout: float = 12.0) -> ReleaseInfo:
     )
 
 
+def fetch_latest(timeout: float = 12.0) -> ReleaseInfo:
+    """Возвращает последний релиз. Бросает UpdaterError при сетевой ошибке."""
+    request = urllib.request.Request(
+        API_URL,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with _open(request, timeout) as response:
+            data = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            # Лимит GitHub API: сначала пробуем API через WARP (другой IP),
+            # затем — узнать тег по редиректу.
+            try:
+                raw = flowseal_fetch.fetch_via_warp_bytes(
+                    API_URL, timeout=timeout, max_bytes=2 * 1024 * 1024
+                )
+                return _release_from_api(json.loads(raw.decode("utf-8")))
+            except Exception:  # noqa: BLE001
+                tag = _tag_from_redirect(timeout)
+                return ReleaseInfo(
+                    tag=tag,
+                    page_url=f"https://github.com/{OWNER}/{REPO}/releases/tag/{tag}",
+                    zip_url=CODELOAD_URL.format(tag=tag),
+                )
+        raise UpdaterError(f"GitHub API: HTTP {exc.code}") from exc
+    except Exception as direct_exc:  # noqa: BLE001
+        # Прямой GitHub API недоступен — пробуем через локальный WARP.
+        try:
+            raw, _how = flowseal_fetch.fetch_bytes(
+                API_URL,
+                timeout=timeout,
+                max_bytes=2 * 1024 * 1024,
+                accept="application/vnd.github+json",
+                label="GitHub API",
+            )
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise UpdaterError(
+                f"Не удалось проверить обновления: {direct_exc}; {exc}"
+            ) from exc
+    return _release_from_api(data)
+
+
+def _validate_archive(
+    destination: Path,
+    release: ReleaseInfo,
+    url: str,
+    log: Callable[[str, str], None] | None = None,
+) -> None:
+    if destination.stat().st_size < 100_000:
+        raise UpdaterError("скачанный архив слишком мал")
+    if not zipfile.is_zipfile(destination):
+        raise UpdaterError("скачанный файл не является zip")
+    digest = hashlib.sha256()
+    with destination.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(128 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if log:
+        log("INFO", f"SHA-256 архива: {actual}")
+    if release.digest and url == release.zip_url:
+        expected = release.digest.lower()
+        if expected.startswith("sha256:"):
+            expected = expected[7:]
+        if actual.lower() != expected:
+            raise UpdaterError("SHA-256 архива не совпадает с GitHub")
+        if log:
+            log("INFO", "SHA-256 совпадает с релизом GitHub")
+
+
 def download(
     release: ReleaseInfo,
     destination: Path,
     log: Callable[[str, str], None] | None = None,
     timeout: float = 60.0,
 ) -> Path:
-    """Скачивает zip релиза. Возвращает путь к файлу."""
+    """Скачивает zip релиза (напрямую, запасной URL и через WARP)."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     urls = [release.zip_url]
     fallback = f"https://github.com/{OWNER}/{REPO}/archive/refs/tags/{release.tag}.zip"
@@ -180,31 +231,24 @@ def download(
             try:
                 with _open(request, timeout) as response, destination.open("wb") as handle:
                     shutil.copyfileobj(response, handle, length=64 * 1024)
-                if destination.stat().st_size < 100_000:
-                    raise UpdaterError("скачанный архив слишком мал")
-                if not zipfile.is_zipfile(destination):
-                    raise UpdaterError("скачанный файл не является zip")
-                digest = hashlib.sha256()
-                with destination.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(128 * 1024), b""):
-                        digest.update(chunk)
-                actual = digest.hexdigest()
-                if log:
-                    log("INFO", f"SHA-256 архива: {actual}")
-                if release.digest and url == release.zip_url:
-                    expected = release.digest.lower()
-                    if expected.startswith("sha256:"):
-                        expected = expected[7:]
-                    if actual.lower() != expected:
-                        raise UpdaterError("SHA-256 архива не совпадает с GitHub")
-                    if log:
-                        log("INFO", "SHA-256 совпадает с релизом GitHub")
+                _validate_archive(destination, release, url, log)
                 return destination
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
                 if log:
                     log("WARN", f"Не удалось скачать ({attempt}/2): {exc}")
                 time.sleep(1.0)
+        # Прямой GitHub недоступен — пробуем через локальный WARP (usque).
+        try:
+            if log:
+                log("INFO", f"Скачивание zapret {release.tag} через локальный WARP: {url}")
+            flowseal_fetch.download_via_warp(url, destination, timeout=30.0)
+            _validate_archive(destination, release, url, log)
+            return destination
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if log:
+                log("WARN", f"Не удалось скачать через WARP: {exc}")
     raise UpdaterError(f"Не удалось скачать обновление: {last_error}")
 
 

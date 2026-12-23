@@ -73,3 +73,23 @@ def test_remove_dns_overrides(tmp_path: Path, monkeypatch) -> None:
     assert gearup.HOSTS_BEGIN not in text
     assert "# base" in text and "127.0.0.1 localhost" in text
     assert gearup.remove_dns_overrides() is False
+
+
+def test_gearup_domain_guard() -> None:
+    for domain in (
+        "gearupbooster.com",
+        "www.gearupbooster.com",
+        "service.booster.gearupportal.com",
+        "sentry.guinfra.com",
+    ):
+        assert gearup.is_gearup_domain(domain), domain
+    for domain in ("example.com", "notgearupbooster.com", "twitch.tv", ""):
+        assert not gearup.is_gearup_domain(domain), domain
+
+
+def test_gearup_network_drivers_shape() -> None:
+    drivers = gearup.network_drivers()
+    assert isinstance(drivers, list)
+    for item in drivers:
+        assert set(item) == {"name", "state", "path"}
+        assert item["state"] in ("running", "stopped", "installed")

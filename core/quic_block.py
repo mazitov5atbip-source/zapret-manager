@@ -91,38 +91,47 @@ def _delete_rules(log: Callable[[str, str], None] | None = None) -> None:
         _run(["delete", "rule", f"name={RULE_PREFIX}-{name}"])
 
 
-def _set_policy(key: str, enabled: bool) -> bool:
+def _set_policy(key: str, enabled: bool) -> tuple[bool, bool]:
+    """Возвращает (успех, значение реально изменилось)."""
     try:
         import winreg
     except ImportError:
-        return False
+        return False, False
     try:
         with winreg.CreateKeyEx(
-            winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_SET_VALUE
+            winreg.HKEY_LOCAL_MACHINE,
+            key,
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE,
         ) as handle:
+            try:
+                current = winreg.QueryValueEx(handle, "QuicAllowed")[0]
+            except FileNotFoundError:
+                current = None
             if enabled:
                 winreg.SetValueEx(handle, "QuicAllowed", 0, winreg.REG_DWORD, 0)
-            else:
-                try:
-                    winreg.DeleteValue(handle, "QuicAllowed")
-                except FileNotFoundError:
-                    pass
-        return True
+                return True, current != 0
+            if current is None:
+                return True, False
+            winreg.DeleteValue(handle, "QuicAllowed")
+            return True, True
     except OSError:
-        return False
+        return False, False
 
 
 def _apply_policy(enabled: bool, log: Callable[[str, str], None] | None = None) -> None:
     """Включает/выключает QUIC через политику Chromium-браузеров."""
-    applied: list[str] = []
+    changed: list[str] = []
+    unchanged: list[str] = []
     failed: list[str] = []
     for name, key in _POLICY_KEYS.items():
         # При включении трогаем только установленные браузеры,
         # при выключении чистим все ключи.
         if enabled and not _installed(name):
             continue
-        if _set_policy(key, enabled):
-            applied.append(name)
+        ok, was_changed = _set_policy(key, enabled)
+        if ok:
+            (changed if was_changed else unchanged).append(name)
         elif enabled:
             failed.append(name)
     if log:
@@ -133,23 +142,37 @@ def _apply_policy(enabled: bool, log: Callable[[str, str], None] | None = None) 
                 + ", ".join(failed)
                 + " (нужны права администратора)",
             )
-        if applied and enabled:
-            log(
-                "INFO",
-                "Force TCP: QuicAllowed=0 для "
-                + ", ".join(applied)
-                + ". Перезапустите браузер.",
-            )
+        if enabled:
+            if changed:
+                log(
+                    "INFO",
+                    "Force TCP: QuicAllowed=0 для "
+                    + ", ".join(changed)
+                    + ". Перезапустите браузер.",
+                )
+            if unchanged:
+                log(
+                    "DEBUG",
+                    "Force TCP: QuicAllowed=0 уже установлен для "
+                    + ", ".join(unchanged),
+                )
+
+
+def _rule_exists(name: str) -> bool:
+    code, _output = _run(["show", "rule", f"name={name}"])
+    return code == 0
 
 
 def apply(enabled: bool, log: Callable[[str, str], None] | None = None) -> None:
     """Включает/выключает обход QUIC для браузеров."""
-    _delete_rules(log)
-    _apply_policy(enabled, log)
     if not enabled:
+        _delete_rules(log)
+        _apply_policy(False, log)
         if log:
             log("INFO", "Force TCP выключен: политика QUIC снята")
         return
+
+    _apply_policy(True, log)
 
     # Firefox не умеет QuicAllowed через реестр — для него правило брандмауэра.
     for name, candidates in _browser_paths().items():
@@ -159,6 +182,10 @@ def apply(enabled: bool, log: Callable[[str, str], None] | None = None) -> None:
         if executable is None:
             continue
         rule = f"{RULE_PREFIX}-{name}"
+        if _rule_exists(rule):
+            if log:
+                log("DEBUG", f"Force TCP: правило QUIC для {name} уже включено")
+            continue
         code, output = _run(
             [
                 "add",

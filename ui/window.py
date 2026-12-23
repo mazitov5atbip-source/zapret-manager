@@ -42,7 +42,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import bcu, discord, flowseal_hosts, gearup, netch, paths, telegram, updater
+from core import bcu, discord, flowseal_hosts, gearup, ipset_sync, netch, paths, telegram, updater
 from core.applog import directory_size
 from core.controller import (
     STATUS_ACTIVE,
@@ -350,6 +350,7 @@ class MainWindow(QMainWindow):
         self._refresh_gearup()
         self._refresh_netch()
         self._refresh_hosts_status()
+        self._refresh_ipset_status()
         self._refresh_sites_menu()
 
     def _build_booster_tab(self) -> QWidget:
@@ -361,13 +362,14 @@ class MainWindow(QMainWindow):
         intro = QLabel(
             "Игровые ускорители (бустеры) снижают пинг и потери пакетов: трафик игры идёт "
             "через оптимизированные серверы. Ниже — официальный GearUP Booster (закрытый, "
-            "бесплатная пробная версия) и открытый аналог Netch с GitHub. Zapret Manager "
-            "работает для них оболочкой: статус, установка, запуск, ссылки."
+            "доступ по подписке; пробный период зависит от аккаунта и региона) и открытый "
+            "аналог Netch с GitHub. Zapret Manager работает для них оболочкой: статус, "
+            "установка, запуск, ссылки."
         )
         intro.setWordWrap(True)
         outer.addWidget(intro)
 
-        gearup_box = QGroupBox("GearUP Booster — официальный ускоритель (бесплатная проба)")
+        gearup_box = QGroupBox("GearUP Booster — официальный ускоритель (подписка / пробный период)")
         gearup_layout = QVBoxLayout(gearup_box)
         gearup_layout.setContentsMargins(12, 12, 12, 12)
         gearup_layout.setSpacing(6)
@@ -382,8 +384,9 @@ class MainWindow(QMainWindow):
             "gearupbooster.com / gearupportal.com; если провайдер блокирует загрузку, оболочка "
             "пробует скачать через локальный WARP-туннель. Для стабильной работы GearUP оболочка "
             "автоматически прописывает рабочие адреса его доменов в hosts (местный DNS отдаёт "
-            "недоступные Akamai-адреса) и сбрасывает кэш DNS. Для работы GearUP нужна регистрация "
-            "в сервисе; есть бесплатная пробная версия."
+            "недоступные Akamai-адреса) и сбрасывает кэш DNS. Доступ к ускорению платный "
+            "(подписка VIP); бесплатный пробный период зависит от аккаунта и региона — "
+            "у некоторых аккаунтов сразу предлагается тариф."
         )
         gearup_description.setWordWrap(True)
         gearup_layout.addWidget(gearup_description)
@@ -893,8 +896,9 @@ class MainWindow(QMainWindow):
         telegram_layout = QVBoxLayout(self.telegram_box)
         telegram_layout.setSpacing(8)
         telegram_note = QLabel(
-            "Провайдер блокирует IP Telegram — обход DPI здесь не помогает. "
-            "Вставьте ссылку MTProto- или SOCKS5-прокси (tg://… или host:port:secret), "
+            "Веб-версия Telegram (t.me, web.telegram.org) идёт через hosts "
+            "(блок Hosts выше). Десктопному Telegram (MTProto) обход DPI не помогает: "
+            "вставьте ссылку MTProto- или SOCKS5-прокси (tg://… или host:port:secret), "
             "проверьте и откройте её в Telegram."
         )
         telegram_note.setObjectName("footer")
@@ -962,6 +966,47 @@ class MainWindow(QMainWindow):
         hosts_row.addStretch(1)
         hosts_layout.addLayout(hosts_row)
         outer.addWidget(hosts_box)
+
+        ipset_box = QGroupBox("IPSet: список адресов (Flowseal .service/ipset-service.txt)")
+        ipset_layout = QVBoxLayout(ipset_box)
+        ipset_layout.setSpacing(8)
+        ipset_note = QLabel(
+            "Приложение скачивает .service/ipset-service.txt из Flowseal/zapret-discord-youtube "
+            "и обновляет lists\\ipset-all.txt (и ipset-all.txt.backup): при запуске, ежедневно "
+            "в 9:00 и по кнопке. Текущий режим IPSet сохраняется: loaded — полный список, "
+            "none — заглушка 203.0.113.113/32, any — пустой файл (свежий список кладётся "
+            "в .backup). Нужен для обхода сервисов, подключающихся по IP."
+        )
+        ipset_note.setObjectName("footer")
+        ipset_note.setWordWrap(True)
+        ipset_layout.addWidget(ipset_note)
+
+        self.ipset_auto_check = QCheckBox(
+            "Обновлять IPSet-список автоматически (при запуске и раз в сутки)"
+        )
+        self.ipset_auto_check.setToolTip(
+            "Проверять .service/ipset-service.txt на GitHub и обновлять списки IPSet, "
+            "если они изменились. Настройка «IPSet-фильтр» при этом не меняется."
+        )
+        ipset_layout.addWidget(self.ipset_auto_check)
+
+        self.ipset_status_label = QLabel("Проверка…")
+        self.ipset_status_label.setObjectName("footer")
+        self.ipset_status_label.setWordWrap(True)
+        ipset_layout.addWidget(self.ipset_status_label)
+
+        ipset_row = QHBoxLayout()
+        self.ipset_update_button = QPushButton("Обновить IPSet сейчас")
+        self.ipset_update_button.setToolTip(
+            "Скачать свежий .service/ipset-service.txt с GitHub и обновить lists\\ipset-all.txt"
+        )
+        self.ipset_source_button = QPushButton("Открыть .service/ipset-service.txt")
+        self.ipset_source_button.setToolTip("Открыть исходный файл на GitHub")
+        ipset_row.addWidget(self.ipset_update_button)
+        ipset_row.addWidget(self.ipset_source_button)
+        ipset_row.addStretch(1)
+        ipset_layout.addLayout(ipset_row)
+        outer.addWidget(ipset_box)
 
         info_box = QGroupBox("Служебное")
         info_layout = QVBoxLayout(info_box)
@@ -1059,6 +1104,7 @@ class MainWindow(QMainWindow):
         self.rutracker_switch.toggled.connect(self._apply_settings)
         self.auto_update_check.toggled.connect(self._mark_settings_dirty)
         self.hosts_auto_check.toggled.connect(self._mark_settings_dirty)
+        self.ipset_auto_check.toggled.connect(self._mark_settings_dirty)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
         self.youtube_ws_combo.currentIndexChanged.connect(self._mark_settings_dirty)
         self.notify_errors_check.toggled.connect(self._mark_settings_dirty)
@@ -1089,6 +1135,10 @@ class MainWindow(QMainWindow):
         self.hosts_source_button.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(flowseal_hosts.PAGE_URL))
         )
+        self.ipset_update_button.clicked.connect(self._ipset_update_action)
+        self.ipset_source_button.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(ipset_sync.PAGE_URL))
+        )
 
         self.controller.update_available.connect(self._on_update_available)
         self.controller.bcu_changed.connect(self._on_bcu_changed)
@@ -1096,6 +1146,10 @@ class MainWindow(QMainWindow):
         self.controller.gearup_changed.connect(self._on_gearup_changed)
         self.controller.netch_changed.connect(self._on_netch_changed)
         self.controller.hosts_sync_finished.connect(self._on_hosts_sync_finished)
+        self.controller.ipset_sync_finished.connect(self._on_ipset_sync_finished)
+        self.controller.gearup_drivers_changed.connect(
+            lambda _drivers: self._refresh_gearup()
+        )
         self.controller.youtube_proxy_changed.connect(self._on_youtube_proxy_changed)
         self.controller.bcu_update_available.connect(self._on_bcu_update)
         self.controller.download_progress.connect(self._on_download_progress)
@@ -1135,6 +1189,7 @@ class MainWindow(QMainWindow):
             self.rutracker_switch,
             self.auto_update_check,
             self.hosts_auto_check,
+            self.ipset_auto_check,
             self.youtube_ws_combo,
             self.notify_errors_check,
             self.notify_fullscreen_check,
@@ -1160,6 +1215,7 @@ class MainWindow(QMainWindow):
             self._update_rutracker_state(settings.rutracker)
             self.auto_update_check.setChecked(settings.auto_update)
             self.hosts_auto_check.setChecked(settings.hosts_auto_update)
+            self.ipset_auto_check.setChecked(settings.ipset_auto_update)
             index = self.youtube_ws_combo.findData(settings.youtube_ws)
             if index >= 0:
                 self.youtube_ws_combo.setCurrentIndex(index)
@@ -1213,6 +1269,7 @@ class MainWindow(QMainWindow):
             rutracker=self.rutracker_switch.isChecked(),
             auto_update=self.auto_update_check.isChecked(),
             hosts_auto_update=self.hosts_auto_check.isChecked(),
+            ipset_auto_update=self.ipset_auto_check.isChecked(),
             youtube_ws=self.youtube_ws_combo.currentData(),
             notify_errors_only=self.notify_errors_check.isChecked(),
             notify_fullscreen=self.notify_fullscreen_check.isChecked(),
@@ -1341,25 +1398,60 @@ class MainWindow(QMainWindow):
 
         sites = list(self.controller.config.settings.custom_sites)
         excluded = list(self.controller.config.settings.excluded_sites)
+        disabled_probes = set(self.controller.config.settings.no_probe_sites)
         status = self.controller.site_status
         all_sites = [(site, "обход") for site in sites] + [
             (site, "исключён") for site in excluded
         ]
+        category_labels = {
+            "dns": "DNS",
+            "timeout": "таймаут",
+            "reset": "сброс соединения",
+            "tls": "TLS",
+            "refused": "порт закрыт",
+            "http": "HTTP 5xx",
+            "network": "сеть",
+            "other": "ошибка",
+        }
         for site, mode_label in all_sites:
             extra = ""
+            tooltip = "Добавлен в «Мои адреса»"
             state = status.get(site)
-            if isinstance(state, dict):
+            if site in disabled_probes:
+                extra = " — проверка отключена"
+                tooltip = "Мониторинг доступности отключён (включить: «Проверка сайтов»)"
+            elif isinstance(state, dict):
                 if state.get("ok"):
                     extra = f" — доступен ({float(state.get('ms') or 0):.0f} мс)"
+                    detail = str(state.get("detail") or "")
+                    tooltip = "Доступен" + (f" · {detail}" if detail else "")
                 else:
-                    extra = " — недоступен"
+                    category = str(state.get("category") or "")
+                    short = category_labels.get(category, "недоступен")
+                    extra = f" — недоступен: {short}"
+                    detail = str(state.get("detail") or "")
+                    tooltip = "Недоступен: " + (detail or short)
             action = self.sites_menu.addAction(f"{site} ({mode_label}){extra}")
             action.setEnabled(False)
-            action.setToolTip("Добавлен в «Мои адреса»")
+            action.setToolTip(tooltip)
         if all_sites:
             self.sites_menu.addSeparator()
             check_action = self.sites_menu.addAction("Проверить сайты")
             check_action.triggered.connect(self.controller.check_sites)
+            probe_menu = self.sites_menu.addMenu("Проверка сайтов (вкл/выкл)")
+            for site, mode_label in all_sites:
+                probe_action = probe_menu.addAction(f"{site} ({mode_label})")
+                probe_action.setCheckable(True)
+                probe_action.setChecked(site not in disabled_probes)
+                probe_action.setToolTip(
+                    "Снимите галочку, чтобы не проверять сайт и не писать о его "
+                    "недоступности в лог"
+                )
+                probe_action.toggled.connect(
+                    lambda checked, value=site: self.controller.set_site_probe_enabled(
+                        value, checked
+                    )
+                )
             remove_menu = self.sites_menu.addMenu("Удалить сайт…")
             for site, mode_label in all_sites:
                 action = remove_menu.addAction(f"{site} ({mode_label})")
@@ -1540,11 +1632,29 @@ class MainWindow(QMainWindow):
             if version:
                 title += f" {version}"
             title += f"\n{executable.parent}"
+            try:
+                drivers = gearup.network_drivers()
+            except Exception:  # noqa: BLE001
+                drivers = []
+            if drivers:
+                names = ", ".join(
+                    f"{item['name']} ({'работает' if item['state'] == 'running' else 'установлен'})"
+                    for item in drivers
+                )
+                title += (
+                    f"\n⚠ Сетевые драйверы GearUP: {names} — возможен конфликт с zapret; "
+                    "если обход сбоит, выключите GearUP."
+                )
+            else:
+                title += (
+                    "\nСетевые драйверы GearUP (WFP/LSP/TAP/WinTun): не обнаружены."
+                )
             self.gearup_status_label.setText(title)
             self.gearup_button.setText("Открыть GearUP")
         else:
             self.gearup_status_label.setText(
-                "Не установлен. Официальный установщик ~34 МБ (GearUP Booster, бесплатная проба)."
+                "Не установлен. Официальный установщик ~34 МБ (GearUP Booster; доступ по "
+                "подписке, пробный период зависит от аккаунта и региона)."
             )
             self.gearup_button.setText("Установить GearUP")
         self.gearup_button.setEnabled(True)
@@ -1633,6 +1743,51 @@ class MainWindow(QMainWindow):
         self.hosts_update_button.setEnabled(False)
         self.hosts_update_button.setText("Обновление…")
         self.controller.update_hosts(True)
+
+    def _refresh_ipset_status(self, data: object = None) -> None:
+        if not isinstance(data, dict):
+            data = dict(ipset_sync.current_status(self.controller.root))
+            data["at"] = self.controller.config.last_ipset_update
+        if not hasattr(self, "ipset_status_label"):
+            return
+        mode = str(data.get("mode") or "none")
+        entries = int(data.get("entries") or 0)
+        backup_entries = int(data.get("backup_entries") or 0)
+        when = ""
+        raw_at = str(data.get("at") or "")
+        if raw_at:
+            try:
+                when = datetime.fromisoformat(raw_at).strftime("%d.%m.%Y %H:%M")
+            except ValueError:
+                when = raw_at
+        mode_labels = {
+            "loaded": "loaded (полный список применяется)",
+            "none": "none (заглушка, обход по IPSet выключен)",
+            "any": "any (фильтр по любым IP)",
+        }
+        mode_text = mode_labels.get(mode, mode)
+        if mode == "loaded":
+            text = f"Режим: {mode_text} · подсетей: {entries}."
+        else:
+            text = (
+                f"Режим: {mode_text} · в ipset-all.txt подсетей: {entries}"
+                + (f", в .backup: {backup_entries}" if backup_entries else ".")
+            )
+        text += f" Последнее обновление: {when or '—'}."
+        error = str(data.get("error") or "")
+        if error:
+            text += f"\nПоследняя попытка не удалась: {error}"
+        self.ipset_status_label.setText(text)
+
+    def _on_ipset_sync_finished(self, data: object) -> None:
+        self.ipset_update_button.setEnabled(True)
+        self.ipset_update_button.setText("Обновить IPSet сейчас")
+        self._refresh_ipset_status(data)
+
+    def _ipset_update_action(self) -> None:
+        self.ipset_update_button.setEnabled(False)
+        self.ipset_update_button.setText("Обновление…")
+        self.controller.update_ipset(True)
 
     def open_booster(self) -> None:
         self.tabs.setCurrentIndex(3)

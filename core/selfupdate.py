@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from . import flowseal_fetch
 from .version import APP_VERSION
 
 OWNER = "mazitov5atbip-source"
@@ -39,19 +40,7 @@ def _opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def fetch_latest(timeout: float = 12.0) -> ManagerRelease:
-    request = urllib.request.Request(
-        API_URL,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
-    )
-    try:
-        with _opener().open(request, timeout=timeout) as response:
-            data = json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        raise SelfUpdateError(f"GitHub API: HTTP {exc.code}") from exc
-    except Exception as exc:  # noqa: BLE001
-        raise SelfUpdateError(f"Не удалось проверить обновления: {exc}") from exc
-
+def _release_from_api(data: dict) -> ManagerRelease:
     tag = str(data.get("tag_name") or "").strip()
     asset_url = ""
     size = 0
@@ -74,8 +63,75 @@ def fetch_latest(timeout: float = 12.0) -> ManagerRelease:
     )
 
 
+def fetch_latest(timeout: float = 12.0) -> ManagerRelease:
+    request = urllib.request.Request(
+        API_URL,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with _opener().open(request, timeout=timeout) as response:
+            data = json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 429):
+            raise SelfUpdateError(f"GitHub API: HTTP {exc.code}") from exc
+        data = None
+    except Exception:  # noqa: BLE001
+        data = None
+    if data is None:
+        # Прямой GitHub API недоступен/лимит — пробуем через локальный WARP.
+        try:
+            raw, _how = flowseal_fetch.fetch_bytes(
+                API_URL,
+                timeout=timeout,
+                max_bytes=2 * 1024 * 1024,
+                accept="application/vnd.github+json",
+                label="GitHub API (менеджер)",
+            )
+            data = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise SelfUpdateError(f"Не удалось проверить обновления: {exc}") from exc
+    return _release_from_api(data)
+
+
 def can_update() -> bool:
     return bool(getattr(sys, "frozen", False))
+
+
+def _expected_sha256(release: ManagerRelease) -> str:
+    expected = release.digest.strip().lower()
+    if expected.startswith("sha256:"):
+        expected = expected[7:]
+    if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
+        raise SelfUpdateError(
+            "В релизе GitHub нет корректного SHA-256 для ZapretManager.exe — "
+            "обновление отклонено"
+        )
+    return expected
+
+
+def _validate_exe(
+    destination: Path,
+    release: ManagerRelease,
+    log: Callable[[str, str], None] | None = None,
+) -> None:
+    size = destination.stat().st_size
+    if size < 1_000_000:
+        raise SelfUpdateError("скачанный exe слишком мал")
+    with destination.open("rb") as handle:
+        if handle.read(2) != b"MZ":
+            raise SelfUpdateError("скачанный файл не является exe")
+    digest = hashlib.sha256()
+    with destination.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    expected = _expected_sha256(release)
+    if log:
+        log("INFO", f"Менеджер: SHA-256 {actual}")
+    if actual != expected:
+        raise SelfUpdateError("SHA-256 exe не совпадает с GitHub")
+    if log:
+        log("INFO", "Менеджер: SHA-256 совпадает с релизом GitHub")
 
 
 def download(
@@ -85,6 +141,7 @@ def download(
     timeout: float = 120.0,
 ) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    _expected_sha256(release)  # без SHA-256 в релизе обновление не качаем
     last_error: Exception | None = None
     for attempt in (1, 2):
         request = urllib.request.Request(
@@ -99,31 +156,27 @@ def download(
                     if not chunk:
                         break
                     handle.write(chunk)
-            size = destination.stat().st_size
-            if size < 1_000_000:
-                raise SelfUpdateError("скачанный exe слишком мал")
-            with destination.open("rb") as handle:
-                if handle.read(2) != b"MZ":
-                    raise SelfUpdateError("скачанный файл не является exe")
-            digest = hashlib.sha256()
-            with destination.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            actual = digest.hexdigest()
-            if log:
-                log("INFO", f"Менеджер: SHA-256 {actual}")
-            if release.digest:
-                expected = release.digest.lower()
-                if expected.startswith("sha256:"):
-                    expected = expected[7:]
-                if actual != expected:
-                    raise SelfUpdateError("SHA-256 exe не совпадает с GitHub")
+            _validate_exe(destination, release, log)
             return destination
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if log:
                 log("WARN", f"Не удалось скачать менеджер ({attempt}/2): {exc}")
             time.sleep(1.0)
+    # Прямой GitHub недоступен — пробуем через локальный WARP (usque).
+    try:
+        if log:
+            log("INFO", "Скачивание менеджера через локальный WARP (usque)…")
+            log("INFO", f"Менеджер: {release.asset_url}")
+        flowseal_fetch.download_via_warp(
+            release.asset_url, destination, timeout=max(30.0, min(timeout, 180.0))
+        )
+        _validate_exe(destination, release, log)
+        return destination
+    except Exception as exc:  # noqa: BLE001
+        last_error = exc
+        if log:
+            log("WARN", f"Не удалось скачать менеджер через WARP: {exc}")
     raise SelfUpdateError(f"Не удалось скачать обновление менеджера: {last_error}")
 
 

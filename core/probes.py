@@ -47,6 +47,7 @@ DEFAULT_PROBES: tuple[tuple[str, str, str, bool], ...] = (
 # в оценку и показываются в логе/статусе.
 EXTRA_PROBES: tuple[tuple[str, str, str, bool], ...] = (
     ("Telegram Web", "https://web.telegram.org", "telegram", False),
+    ("Telegram t.me", "https://t.me", "telegram", False),
     ("Telegram API", "https://api.telegram.org", "telegram", False),
     ("WhatsApp Web", "https://web.whatsapp.com", "whatsapp", False),
     ("WhatsApp Media", "https://mmg.whatsapp.net/", "whatsapp", False),
@@ -55,8 +56,21 @@ EXTRA_PROBES: tuple[tuple[str, str, str, bool], ...] = (
     ("Instagram CDN", "https://scontent.cdninstagram.com", "instagram", False),
 )
 
+# Десктопный Telegram (MTProto) ходит напрямую на IP дата-центров, а не через
+# веб-домены из hosts. Проверяем TCP до известных DC: если недоступны — нужен
+# VPN или MTProto/SOCKS-прокси, даже когда веб-версия открывается.
+MTPROTO_TAG = "TCP:telegram-dcs"
+MTPROTO_DC_ENDPOINTS: tuple[str, ...] = (
+    "149.154.167.50",
+    "149.154.167.51",
+    "149.154.175.50",
+    "91.108.56.130",
+    "91.108.56.149",
+)
+
 SERVICE_LABELS = {
-    "telegram": "Telegram",
+    "telegram": "Telegram Web",
+    "telegram_mtproto": "Telegram MTProto",
     "whatsapp": "WhatsApp",
     "instagram": "Instagram",
 }
@@ -343,6 +357,47 @@ def _tcp_probe(name: str, host: str, ports: Iterable[int], timeout: float) -> Pr
     )
 
 
+def _tcp_hosts_probe(
+    spec: ProbeSpec, hosts: Iterable[str], port: int, timeout: float
+) -> ProbeResult:
+    """Параллельная TCP-проверка списка хостов (например, DC Telegram MTProto)."""
+    started = time.perf_counter()
+    output: queue.Queue[bool] = queue.Queue()
+
+    def worker(host: str) -> None:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                output.put(True)
+        except OSError:
+            pass
+
+    for host in hosts:
+        threading.Thread(target=worker, args=(host,), daemon=True).start()
+    deadline = time.monotonic() + timeout + 0.5
+    while time.monotonic() < deadline:
+        try:
+            if output.get(timeout=0.15):
+                elapsed = int((time.perf_counter() - started) * 1000)
+                return ProbeResult(
+                    name=spec.name,
+                    url=spec.url,
+                    group=spec.group,
+                    critical=spec.critical,
+                    ok=True,
+                    ms=elapsed,
+                )
+        except queue.Empty:
+            continue
+    return ProbeResult(
+        name=spec.name,
+        url=spec.url,
+        group=spec.group,
+        critical=spec.critical,
+        ok=False,
+        error="DC Telegram недоступны по TCP — нужен VPN или MTProto/SOCKS-прокси",
+    )
+
+
 def parse_targets(path: Path) -> list[ProbeSpec]:
     """Читает utils/targets.txt: Key = "https://..." или Key = "PING:1.2.3.4"."""
     specs: list[ProbeSpec] = []
@@ -373,6 +428,9 @@ def build_probe_list(root: Path | None, include_extra: bool = True) -> list[Prob
             ProbeSpec(name, url, group, critical)
             for name, url, group, critical in EXTRA_PROBES
         ]
+        specs.append(
+            ProbeSpec("Telegram MTProto", MTPROTO_TAG, "telegram_mtproto", False)
+        )
     if root is not None:
         seen = {spec.url.rstrip("/").lower() for spec in specs}
         for extra in parse_targets(root / "utils" / "targets.txt"):
@@ -426,35 +484,78 @@ def check_game_server(
         return False, None, str(exc)
 
 
-def check_site(domain: str, timeout: float = 6.0) -> tuple[bool, float | None, str]:
-    """HTTP/HTTPS-проверка сайта из списка «Мои адреса»."""
+def _classify_site_error(exc: Exception) -> tuple[str, str]:
+    """Категория и понятное описание ошибки проверки сайта."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, socket.gaierror):
+        return "dns", "DNS не находит домен (проверьте имя или DNS)"
+    if isinstance(reason, ssl.SSLError):
+        return "tls", "ошибка TLS/сертификата"
+    if isinstance(reason, ConnectionRefusedError):
+        return "refused", "порт закрыт — сайт не отвечает на 80/443"
+    if isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return "reset", "соединение сброшено (похоже на DPI-блок)"
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+        return "timeout", "таймаут (возможен DPI-блок или сайт не отвечает)"
+    detail = str(reason).replace("\n", " ").strip()[:120] or type(reason).__name__
+    return "network", detail
+
+
+def check_site(
+    domain: str, timeout: float = 6.0, attempts: int = 2
+) -> tuple[bool, float | None, str, str]:
+    """HTTP/HTTPS-проверка сайта из «Мои адреса» с ретраем.
+
+    Возвращает (ok, ms, detail, category), где category:
+    ok | dns | timeout | reset | tls | refused | http | network | other.
+    """
     host = str(domain or "").strip()
     if not host:
-        return False, None, "пустой адрес"
-    last_error = ""
+        return False, None, "пустой адрес", "other"
+    attempts = max(1, int(attempts))
+    last_ok = False
+    last_ms: float | None = None
+    last_detail = "нет ответа"
+    last_category = "other"
     for scheme in ("https", "http"):
-        url = f"{scheme}://{host}/"
-        started = time.perf_counter()
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
-        )
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=_ssl_context()),
-        )
-        try:
-            with opener.open(request, timeout=timeout) as response:
+        tries = attempts if scheme == "https" else 1
+        for attempt in range(tries):
+            url = f"{scheme}://{host}/"
+            started = time.perf_counter()
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+            )
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=_ssl_context()),
+            )
+            try:
+                with opener.open(request, timeout=timeout) as response:
+                    elapsed = (time.perf_counter() - started) * 1000
+                    return True, elapsed, f"HTTP {response.status}", "ok"
+            except urllib.error.HTTPError as exc:
                 elapsed = (time.perf_counter() - started) * 1000
-                return True, elapsed, f"HTTP {response.status}"
-        except urllib.error.HTTPError as exc:
-            if exc.code in (200, 204, 301, 302, 400, 401, 403, 404, 429):
-                elapsed = (time.perf_counter() - started) * 1000
-                return True, elapsed, f"HTTP {exc.code}"
-            last_error = f"HTTP {exc.code}"
-        except Exception as exc:  # noqa: BLE001
-            last_error = str(exc)
-    return False, None, last_error
+                if exc.code < 500:
+                    # Сервер ответил (в т.ч. 401/403/404) — сайт живой.
+                    return True, elapsed, f"HTTP {exc.code}", "ok"
+                last_ok = False
+                last_ms = None
+                last_detail = f"сайт ответил HTTP {exc.code} (ошибка сервера)"
+                last_category = "http"
+            except Exception as exc:  # noqa: BLE001
+                last_ok = False
+                last_ms = None
+                last_category, last_detail = _classify_site_error(exc)
+            if last_category == "dns":
+                return False, None, last_detail, last_category
+            if attempt + 1 < tries:
+                time.sleep(0.35)
+        # Если HTTPS дважды упал по таймауту/сбросу, HTTP обычно так же
+        # заблокирован — не тратим ещё один таймаут.
+        if scheme == "https" and last_category in ("timeout", "reset"):
+            break
+    return last_ok, last_ms, last_detail, last_category
 
 
 def base_internet_ok(timeout: float = 2.0, cache_seconds: float = 4.0) -> bool:
@@ -592,6 +693,8 @@ def check_targets(
         if spec.url.upper().startswith("PING:"):
             host = spec.url.split(":", 1)[1]
             return _tcp_probe(spec.name, host, (443, 80, 53), seconds)
+        if spec.url == MTPROTO_TAG:
+            return _tcp_hosts_probe(spec, MTPROTO_DC_ENDPOINTS, 443, seconds)
         return _http_probe(spec, seconds)
 
     results = _run_parallel(specs, timeout, runner)
