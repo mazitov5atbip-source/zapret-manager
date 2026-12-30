@@ -132,10 +132,16 @@ def stop_rust_manager(log=None) -> bool:
 
 
 def is_fullscreen() -> bool:
-    """True, если активно полноэкранное приложение/игра."""
+    """True, если активно полноэкранное приложение/игра (без падения на 64-бит)."""
     try:
-        state = ctypes.windll.shell32.SHQueryUserNotificationState()
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+        state = ctypes.c_int(0)
+        hresult = shell32.SHQueryUserNotificationState(ctypes.byref(state))
+        if hresult != 0:
+            return False
         # 3 = D3D fullscreen, 4 = presentation mode
-        return state in (3, 4)
+        return state.value in (3, 4)
     except Exception:  # noqa: BLE001
         return False

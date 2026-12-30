@@ -756,6 +756,94 @@ def deactivate(log: Log = None) -> None:
         _enabled = False
 
 
+def _policy_applied_browsers() -> list[str]:
+    try:
+        import winreg
+    except ImportError:
+        return []
+    from . import quic_block
+
+    result: list[str] = []
+    for name, key in _POLICY_KEYS.items():
+        if not quic_block._installed(name):
+            continue
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ) as handle:
+                value, _kind = winreg.QueryValueEx(handle, "ProxySettings")
+            if _is_our_policy(value):
+                result.append(name)
+        except (FileNotFoundError, OSError):
+            continue
+    return result
+
+
+def _direct_youtube_ok(timeout: float) -> bool:
+    import urllib.request
+
+    request = urllib.request.Request(
+        "https://www.youtube.com/generate_204",
+        headers={"User-Agent": "Mozilla/5.0 ZapretManager"},
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return int(getattr(response, "status", 200)) < 500
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _pac_server_ok(url: str, timeout: float) -> bool:
+    if not url:
+        return False
+    import urllib.request
+
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as response:
+            body = response.read(2048).decode("utf-8", errors="replace")
+        return response.status == 200 and "FindProxyForURL" in body
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def diagnose(timeout: float = 5.0) -> dict[str, Any]:
+    """Раздельная диагностика маршрутов: direct, SOCKS5, PAC, политика браузеров."""
+    global _proc
+    from . import health
+
+    port = int(_port or DEFAULT_PORT)
+    socks_ok = bool(probe(port, timeout=timeout))
+    pac_ok = _pac_server_ok(_pac_url, timeout) if _enabled else False
+    browsers = _policy_applied_browsers()
+    usque_running = bool(_proc is not None and _proc.poll() is None)
+    direct_ok = _direct_youtube_ok(timeout)
+    if _enabled and socks_ok and pac_ok and browsers:
+        route = "WARP (usque SOCKS5 + PAC)"
+        state = health.HealthState.HEALTHY.value
+    elif _enabled:
+        route = "WARP настроен частично (проверьте usque/PAC/политику)"
+        state = health.HealthState.DEGRADED.value
+    else:
+        route = "напрямую (WARP выключен)"
+        state = health.HealthState.HEALTHY.value if direct_ok else health.HealthState.FAILED.value
+    return {
+        "state": state,
+        "route": route,
+        "direct_ok": direct_ok,
+        "socks_ok": socks_ok,
+        "pac_ok": pac_ok,
+        "policy_applied": browsers,
+        "usque_running": usque_running,
+        "enabled": bool(_enabled),
+        "port": port,
+        "pac_url": _pac_url,
+        "at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def is_active() -> bool:
     return bool(_enabled)
 

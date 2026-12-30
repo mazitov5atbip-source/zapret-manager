@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import autostart, bcu, conflicts, diagnostics, discord, dns_check, flowseal_hosts, gearup, ipset_sync, netch, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube_proxy
+from . import activity, autostart, bcu, conflicts, diagnostics, discord, discord_diag, dns_check, flowseal_hosts, gearup, health, ipset_sync, netch, network, paths, probes, quic_block, selfupdate, service_lists, telegram, updater, youtube, youtube_proxy
 from .applog import FileLogger, directory_size, prune_logs
 from .config import Config, Settings
 from .strategies import Strategy, scan_strategies
@@ -70,7 +70,8 @@ class Controller(QObject):
     update_available = pyqtSignal(object)  # {"tag","local","page_url"} или None
     zapret_version_changed = pyqtSignal(str)
     telegram_status = pyqtSignal(str, str)  # level, message
-    services_changed = pyqtSignal(object)  # {"discord": bool, ...}
+    services_changed = pyqtSignal(object)  # {сервис: {"state","detail","components"}}
+    diagnostics_updated = pyqtSignal(object)  # снимок реальных измерений для вкладки «Диагностика»
     manager_update_available = pyqtSignal(object)
     bcu_changed = pyqtSignal(bool)
     bcu_update_available = pyqtSignal(object)
@@ -140,6 +141,30 @@ class Controller(QObject):
         self._rust_yield_started = False
         self._last_gearup_driver_check = 0.0
         self._gearup_drivers_seen: tuple[str, ...] | None = None
+        # Состояние компонентов сервисов и независимые счётчики сбоев.
+        self._components: dict[str, dict[str, dict[str, Any]]] = {}
+        self._service_fail_counts: dict[str, int] = {}
+        self._service_retry_at: dict[str, float] = {}
+        self._confirm_at = 0.0
+        self._deferred_recovery = False
+        self._recovery_in_progress = False
+        self._switch_backoff = 0
+        self._last_full_check = 0.0
+        self._started_mono = time.monotonic()
+        self._started_at = datetime.now().isoformat(timespec="seconds")
+        self._reconnect_count = 0
+        self._last_failure_reason = ""
+        self._last_success_at = ""
+        self._diag_latest: dict[str, Any] = {}
+        self._last_dns_results: list[dict[str, Any]] = []
+        self._resume_grace_until = 0.0
+        self._last_mono_tick = time.monotonic()
+        self._last_net_key: str | None = None
+        self._last_net_check = 0.0
+        self._last_report: probes.Report | None = None
+        self._last_avg_ms: int | None = None
+        self._update_in_progress = False
+        self._activity_status: dict[str, Any] = {"protected": False, "reasons": [], "manual": False}
 
         if root is not None and not self.config.zapret_version:
             detected = updater.detect_local_version(root)
@@ -1195,26 +1220,121 @@ class Controller(QObject):
         return result
 
     # ------------------------------------------------------------- core checks
+    SERVICE_GROUPS = ("discord", "youtube", "telegram", "whatsapp", "instagram")
+    REQUIRED_COMPONENTS = {
+        "discord": ("Discord API", "Discord Gateway", "Discord CDN"),
+        "youtube": ("YouTube", "YouTube Images", "YouTube Video CDN", "YouTube Video Data"),
+        "telegram": ("Telegram Web", "Telegram t.me", "Telegram API", "Telegram MTProto"),
+        "whatsapp": ("WhatsApp Web", "WhatsApp Media", "WhatsApp Static"),
+        "instagram": ("Instagram", "Instagram CDN"),
+    }
+
+    def _ingest_report(self, report: probes.Report | None) -> None:
+        """Обновляет свежие результаты компонентов, не затирая полную проверку быстрой."""
+        if report is None:
+            return
+        now = time.monotonic()
+        for item in report.results:
+            if item.group in ("discord", "youtube", "whatsapp", "instagram"):
+                service = item.group
+            elif item.group in ("telegram", "telegram_mtproto"):
+                service = "telegram"
+            else:
+                continue
+            self._components.setdefault(service, {})[item.name] = {
+                "state": item.state,
+                "ms": item.ms,
+                "error": item.error,
+                "error_code": item.error_code,
+                "detail": item.error or (
+                    f"{item.ms} мс" if item.ms is not None else ""
+                ),
+                "at": now,
+            }
+
+    def _service_states(self) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        proxy_set = bool(self.config.telegram_proxy)
+        result: dict[str, dict[str, Any]] = {}
+        for service in self.SERVICE_GROUPS:
+            required = list(self.REQUIRED_COMPONENTS.get(service, ()))
+            if service == "telegram" and proxy_set:
+                required = [name for name in required if name != "Telegram MTProto"]
+            components: dict[str, dict[str, Any]] = {}
+            for name in required:
+                data = self._components.get(service, {}).get(name)
+                ttl = 900.0 if name in (
+                    "YouTube Video CDN", "YouTube Video Data", "Telegram MTProto"
+                ) else 420.0
+                if not data or now - float(data.get("at") or 0.0) > ttl:
+                    state = health.HealthState.UNKNOWN.value
+                    detail = "нет свежих данных"
+                    ms = None
+                else:
+                    state = str(data.get("state") or health.HealthState.UNKNOWN.value)
+                    detail = str(data.get("detail") or "")
+                    ms = data.get("ms")
+                components[name] = {"state": state, "detail": detail, "ms": ms}
+            combined = health.combine([item["state"] for item in components.values()])
+            failed = [n for n, c in components.items() if c["state"] == health.HealthState.FAILED.value]
+            unknown = [n for n, c in components.items() if c["state"] == health.HealthState.UNKNOWN.value]
+            if combined == health.HealthState.HEALTHY:
+                detail = "все компоненты работают"
+            elif unknown and not failed:
+                detail = "нет данных: " + ", ".join(unknown)
+            elif failed:
+                detail = "сбой: " + ", ".join(failed)
+            else:
+                detail = "частично работает"
+            if service == "telegram" and proxy_set:
+                detail += " · MTProto через прокси"
+            result[service] = {
+                "state": combined.value,
+                "detail": detail,
+                "components": components,
+            }
+        return result
+
     def _record(self, strategy: Strategy, report: probes.Report | None, ok: bool) -> None:
         if report is None:
             return
         errors = "; ".join(
-            f"{item.name}: {item.error or item.status or 'fail'}" for item in report.failures()
+            f"{item.name}: {item.error or item.status or item.state or 'fail'}"
+            for item in report.failures()
         )
-        self.config.set_rating(
-            strategy.key,
-            {
-                "ok": ok,
-                "success_rate": round(report.success_rate, 3),
-                "avg_ms": report.avg_ms,
-                "score": report.score,
-                "error": errors[:400],
-            },
-        )
+        video_items = [item for item in report.results if item.url in probes.VIDEO_TAGS]
+        video_ok: bool | None = None
+        if video_items:
+            video_ok = any(
+                item.state == health.HealthState.HEALTHY.value for item in video_items
+            )
+        discord_items = [item for item in report.results if item.group == "discord"]
+        discord_ok: bool | None = None
+        if discord_items:
+            discord_state = report.group_state("discord")
+            discord_ok = discord_state != health.HealthState.FAILED.value
+        sample = {
+            "ok": bool(ok),
+            "rate": round(report.success_rate, 3),
+            "avg_ms": report.avg_ms,
+            "video_ok": video_ok,
+            "discord_ok": discord_ok,
+            "error": errors[:400],
+            "network": network.current_network_key(),
+        }
+        self.config.record_sample(strategy.key, sample, connection=bool(ok))
         self.ratings_changed.emit(self.ratings_view())
 
     def _record_start_failure(self, strategy: Strategy, error: str) -> None:
-        self.config.mark_failure(strategy.key, error[:400])
+        self.config.record_sample(
+            strategy.key,
+            {
+                "ok": False,
+                "rate": 0.0,
+                "error": error[:400],
+                "network": network.current_network_key(),
+            },
+        )
         self.ratings_changed.emit(self.ratings_view())
 
     def _missing_services(self, report: probes.Report | None) -> list[str]:
@@ -1250,15 +1370,88 @@ class Controller(QObject):
         missing = self._missing_services(report)
         return (" · нет: " + ", ".join(missing)) if missing else ""
 
-    def _publish_services(self, report: probes.Report | None) -> None:
-        if report is None:
+    def _publish_services(self, report: probes.Report | None = None) -> None:
+        self._ingest_report(report)
+        states = self._service_states()
+        self.services_changed.emit(states)
+        self._diag_latest["services"] = states
+
+    def _refresh_activity(self) -> dict[str, Any]:
+        settings = self.config.settings
+        manual = bool(settings.protect_manual)
+        if settings.protect_active or manual:
+            status = activity.detect(manual=manual)
+        else:
+            status = {"protected": False, "reasons": [], "manual": False}
+        self._activity_status = status
+        return status
+
+    def _process_service_health(self, report: probes.Report) -> list[str]:
+        """Независимые счётчики сбоев, подтверждение и запуск восстановления."""
+        self._ingest_report(report)
+        states = self._service_states()
+        settings = self.config.settings
+        now = time.monotonic()
+        to_recover: list[str] = []
+        any_pending = False
+        for service in ("discord", "youtube"):
+            info = states.get(service) or {}
+            comps = info.get("components") or {}
+            failed = [
+                name for name, comp in comps.items()
+                if comp.get("state") == health.HealthState.FAILED.value
+            ]
+            was = self._service_fail_counts.get(service, 0)
+            if failed:
+                count = was + 1
+                self._service_fail_counts[service] = count
+                if count == 1:
+                    self._log(
+                        "WARN",
+                        f"{service}: сбой компонентов ({', '.join(failed)}) — "
+                        f"подтверждаю поверкой ({count}/{settings.fail_threshold})",
+                    )
+                else:
+                    self._log(
+                        "DEBUG",
+                        f"{service}: сбой подтверждён ({count}/{settings.fail_threshold})",
+                    )
+                if count >= settings.fail_threshold:
+                    self._service_fail_counts[service] = 0
+                    to_recover.append(service)
+                else:
+                    any_pending = True
+            else:
+                if was:
+                    self._log("INFO", f"{service}: сбой снят, компоненты снова доступны")
+                self._service_fail_counts[service] = 0
+        if any_pending:
+            delay = settings.confirm_retry_delay
+            self._confirm_at = min(
+                self._confirm_at or (now + delay), now + delay
+            )
+        else:
+            self._confirm_at = 0.0
+        self._publish_services(None)
+        if to_recover:
+            self._trigger_recovery(to_recover)
+        return to_recover
+
+    def _trigger_recovery(self, services: list[str]) -> None:
+        if self._recovery_in_progress or self._stop.is_set():
             return
-        groups: dict[str, bool] = {}
-        for group in ("discord", "youtube", "telegram", "whatsapp", "instagram"):
-            items = [item for item in report.results if item.group == group]
-            if items:
-                groups[group] = any(item.ok for item in items)
-        self.services_changed.emit(groups)
+        status = self._refresh_activity()
+        if status.get("protected") and self._check_running():
+            self._deferred_recovery = True
+            self._log(
+                "WARN",
+                "Подтверждён сбой " + ", ".join(services)
+                + ", но активна защита соединения ("
+                + activity.describe(status) + ") — переключение отложено",
+            )
+            return
+        self._deferred_recovery = False
+        self._handle_failure("подтверждён сбой: " + ", ".join(services))
 
     def _activate(self, strategy: Strategy, report: probes.Report | None = None) -> None:
         self.current = strategy
@@ -1267,6 +1460,12 @@ class Controller(QObject):
         self._video_fail_streak = 0
         self._retry_at = 0.0
         self._last_switch_at = time.monotonic()
+        self._switch_backoff = 0
+        self._service_fail_counts.clear()
+        self._confirm_at = 0.0
+        self._deferred_recovery = False
+        self._last_success_at = datetime.now().isoformat(timespec="seconds")
+        self._last_failure_reason = ""
         self.strategy_changed.emit(strategy.name)
         detail = STATUS_LABELS[STATUS_ACTIVE]
         if report is not None:
@@ -1472,6 +1671,7 @@ class Controller(QObject):
             self._log("DEBUG", f"DNS-проверка пропущена: {exc}")
             return
         messages = dns_check.warnings(results)
+        self._last_dns_results = list(results)
         if messages:
             for message in messages:
                 self._log("WARN", f"DNS: {message}")
@@ -1605,6 +1805,12 @@ class Controller(QObject):
             return
 
         self._set_status(STATUS_STARTING, "Подготовка окружения…")
+        self._last_mono_tick = time.monotonic()
+        self._last_net_key = network.current_network_key()
+        self._service_fail_counts.clear()
+        self._confirm_at = 0.0
+        self._deferred_recovery = False
+        self._last_full_check = 0.0
         self.winws.stop_conflicting_service()
         self.winws.kill_all("запуск приложения")
         self._prepare_lists()
@@ -1621,10 +1827,14 @@ class Controller(QObject):
                 dedupe=True,
             )
         self._apply_force_tcp()
+        if self.config.recovered_from_backup:
+            self._log("WARN", "config.json был повреждён — восстановлен из config.json.bak")
         self._job_check_conflicts()
         self._job_check_game_server()
         self._job_check_sites()
         self._submit("bcu-check", self._job_check_bcu, dedupe=True)
+        if self.config.settings.extra_services or self.config.settings.youtube_proxy_enabled:
+            self._submit("diagnostics-start", lambda: self._job_diagnostics("quick"), dedupe=True)
         if self.config.settings.autostart:
             ok, message = autostart.repair_if_needed()
             self._log("INFO" if ok else "WARN", f"Автозапуск: {message}")
@@ -1645,19 +1855,22 @@ class Controller(QObject):
         if self._stop.is_set():
             return
 
-        if reason != "старт" and conflicts.is_fullscreen():
-            self._log(
-                "WARN",
-                "Перебор отложен: обнаружен полноэкранный режим/игра. "
-                "Повтор через 5 минут.",
-            )
-            self._retry_at = time.monotonic() + 300
-            self._notify(
-                "info",
-                "Zapret Manager",
-                "Перебор отложен: игра в полноэкранном режиме",
-            )
-            return
+        if reason != "старт":
+            status = self._refresh_activity()
+            if status.get("protected"):
+                phrase = activity.describe(status)
+                self._log(
+                    "WARN",
+                    f"Перебор отложен: активна защита соединения ({phrase}). "
+                    "Повтор через 5 минут.",
+                )
+                self._retry_at = time.monotonic() + 300
+                self._notify(
+                    "info",
+                    "Zapret Manager",
+                    f"Перебор отложен: {phrase}",
+                )
+                return
 
         settings = self.config.settings
         self._last_benchmark_ok = None
@@ -2100,8 +2313,16 @@ class Controller(QObject):
                 "info", "Zapret Manager", f"Доступно обновление zapret {release.tag}"
             )
             if self.config.settings.auto_update:
-                self._log("INFO", "Автообновление включено — устанавливаю без подтверждения")
-                self._job_install_update(release.tag)
+                status = self._refresh_activity()
+                if status.get("protected"):
+                    self._log(
+                        "INFO",
+                        "Автообновление zapret отложено: активна защита соединения ("
+                        + activity.describe(status) + ")",
+                    )
+                else:
+                    self._log("INFO", "Автообновление включено — устанавливаю без подтверждения")
+                    self._job_install_update(release.tag)
             return
 
         self.latest_release = None
@@ -2138,6 +2359,18 @@ class Controller(QObject):
             self._log("WARN", f"Не удалось сохранить бэкап config.json: {exc}")
 
     def _job_install_update(
+        self, tag: str | None = None, benchmark: bool = True
+    ) -> bool:
+        if self._update_in_progress:
+            self._log("INFO", "Обновление уже выполняется — повторный запуск пропущен")
+            return False
+        self._update_in_progress = True
+        try:
+            return self._job_install_update_impl(tag, benchmark)
+        finally:
+            self._update_in_progress = False
+
+    def _job_install_update_impl(
         self, tag: str | None = None, benchmark: bool = True
     ) -> bool:
         if self.root is None or self._stop.is_set():
@@ -2260,6 +2493,16 @@ class Controller(QObject):
         )
 
     def _job_install_manager(self) -> None:
+        if self._update_in_progress:
+            self._log("INFO", "Обновление уже выполняется — повторный запуск пропущен")
+            return
+        self._update_in_progress = True
+        try:
+            self._job_install_manager_impl()
+        finally:
+            self._update_in_progress = False
+
+    def _job_install_manager_impl(self) -> None:
         release = self.manager_release
         if release is None:
             try:
@@ -2368,6 +2611,23 @@ class Controller(QObject):
             pass
         self.quit_requested.emit()
 
+    def _reset_after_environment(self, reason: str) -> None:
+        """Сброс кэшей и счётчиков после сна/смены сети; пауза на инициализацию."""
+        probes.reset_base_cache()
+        youtube._invalidate()
+        network.current_network_key(force=True)
+        self._service_fail_counts.clear()
+        self._confirm_at = 0.0
+        self._retry_at = 0.0
+        self._last_full_check = 0.0
+        self._fail_streak = 0
+        self._resume_grace_until = time.monotonic() + 8.0
+        self._last_watchdog_tick = 0.0
+        self._log(
+            "INFO",
+            f"Системное событие: {reason}. Жду инициализацию сети 8 с, затем проверка.",
+        )
+
     def _watchdog_loop(self) -> None:
         while not self._stop.wait(2.0):
             if self._stop.is_set():
@@ -2375,16 +2635,28 @@ class Controller(QObject):
             if not self._rust_yield_started and conflicts.rust_manager_pids():
                 self._yield_to_rust()
                 break
-            driver_now = time.monotonic()
+            now = time.monotonic()
+            # Выход из сна/гибернации: разрыв в монотонном времени > 10 с.
+            if now - self._last_mono_tick > 10.0:
+                self._reset_after_environment("пробуждение после сна/гибернации")
+            self._last_mono_tick = now
+            if now - self._last_net_check >= 30.0:
+                self._last_net_check = now
+                key = network.current_network_key()
+                if self._last_net_key is None:
+                    self._last_net_key = key
+                elif key != self._last_net_key and key != "unknown":
+                    self._last_net_key = key
+                    self._reset_after_environment("изменилось сетевое подключение")
+            driver_now = now
             if driver_now - self._last_gearup_driver_check >= 10:
                 self._last_gearup_driver_check = driver_now
                 self._check_gearup_drivers()
-            proxy_now = time.monotonic()
             if (
                 self.config.settings.youtube_proxy_enabled
-                and proxy_now - self._last_youtube_proxy_check >= 60
+                and now - self._last_youtube_proxy_check >= 60
             ):
-                self._last_youtube_proxy_check = proxy_now
+                self._last_youtube_proxy_check = now
                 self._submit("youtube-proxy-check", self._job_check_youtube_proxy)
             if self.root is None or not self.strategies:
                 continue
@@ -2393,8 +2665,18 @@ class Controller(QObject):
                 continue
             if self.status in (STATUS_STOPPED, STATUS_TESTING, STATUS_STARTING):
                 continue
-            now = time.monotonic()
-            if now - self._last_watchdog_tick < settings.check_interval:
+            if now < self._resume_grace_until:
+                continue
+            # Подтверждение сбоя быстрой повторной проверкой (5–10 с).
+            if self._confirm_at and now >= self._confirm_at:
+                self._confirm_at = 0.0
+                self._submit("confirm-check", self._job_watchdog, dedupe=True)
+                continue
+            # Адаптивный интервал: при подозрении на сбой — чаще.
+            interval = float(settings.check_interval)
+            if any(self._service_fail_counts.values()):
+                interval = max(8.0, min(interval, 15.0))
+            if now - self._last_watchdog_tick < interval:
                 continue
             self._last_watchdog_tick = now
             self._submit("watchdog", self._job_watchdog)
@@ -2402,13 +2684,16 @@ class Controller(QObject):
     def _job_watchdog(self) -> None:
         if self._stop.is_set():
             return
-        if time.monotonic() - self._last_conflict_check > 300:
+        now = time.monotonic()
+        if now < self._resume_grace_until:
+            return
+        if now - self._last_conflict_check > 300:
             self._job_check_conflicts()
-        if time.monotonic() - self._last_game_check > 300:
+        if now - self._last_game_check > 300:
             self._job_check_game_server()
-        if time.monotonic() - self._last_site_check > 600:
+        if now - self._last_site_check > 600:
             self._job_check_sites()
-        if time.monotonic() - self._last_log_prune > 6 * 3600:
+        if now - self._last_log_prune > 6 * 3600:
             self._prune_winws_logs()
         settings = self.config.settings
         if not settings.watchdog_enabled:
@@ -2417,11 +2702,15 @@ class Controller(QObject):
             return
 
         if self._retry_at:
-            if time.monotonic() < self._retry_at:
+            if now < self._retry_at:
                 return
             self._retry_at = 0.0
-            self._log("INFO", "Повторная попытка подбора стратегии")
-            self._job_benchmark(False, "повтор после сбоя")
+            if self._deferred_recovery or any(self._service_fail_counts.values()):
+                self._deferred_recovery = False
+                self._trigger_recovery(["discord/youtube"])
+            else:
+                self._log("INFO", "Повторная попытка подбора стратегии")
+                self._job_benchmark(False, "повтор после сбоя")
             return
 
         if not probes.base_internet_ok():
@@ -2432,6 +2721,13 @@ class Controller(QObject):
                     "Нет доступа к интернету. Проверьте Wi-Fi/кабель.",
                 )
             self._fail_streak = 0
+            self._service_fail_counts.clear()
+            self._confirm_at = 0.0
+            return
+        if self.status == STATUS_NO_INTERNET:
+            self._log("INFO", "Базовый интернет восстановился — жду инициализацию сети")
+            self._resume_grace_until = time.monotonic() + 5.0
+            self._set_status(STATUS_RECONNECTING, "Сеть восстановилась, проверяю…")
             return
 
         if self.current is None:
@@ -2442,125 +2738,268 @@ class Controller(QObject):
         if not self._check_running():
             self._log("WARN", "winws.exe не запущен — перезапускаю стратегию")
             self._set_status(STATUS_RECONNECTING, "Процесс обхода завершился")
-            self._handle_failure("winws.exe неожиданно завершился")
+            self._handle_failure("winws.exe неожиданно завершился", emergency=True)
             return
 
-        self._watchdog_round += 1
-        full = self._watchdog_round % FULL_CHECK_EVERY == 0
+        full = (
+            self._last_full_check <= 0
+            or now - self._last_full_check >= settings.extended_check_interval
+        )
+        if full:
+            self._last_full_check = now
         report = probes.check_targets(
             self.root,
             settings.request_timeout,
             full=full,
             include_extra=full and settings.extra_services,
         )
+        self._last_report = report
+        if report.avg_ms is not None:
+            self._last_avg_ms = report.avg_ms
+        self._watchdog_round += 1
         if full:
-            self._log(
-                "DEBUG",
-                f"Плановая полная проверка: {report.summary()}",
-            )
-            video_failed = any(
-                item.name.startswith("YouTube Video") and not item.ok
-                for item in report.results
-            )
-            if video_failed:
-                self._video_fail_streak += 1
-                self._log(
-                    "WARN",
-                    f"Видео YouTube не загружается ({self._video_fail_streak}/2)",
-                )
-                if self._video_fail_streak >= 2:
-                    self._video_fail_streak = 0
-                    self._fail_streak = 0
-                    self._set_status(
-                        STATUS_RECONNECTING,
-                        "Видео YouTube не работает — ищу другую стратегию",
-                    )
-                    self._handle_failure("видео YouTube недоступно")
-                    return
-            else:
-                self._video_fail_streak = 0
-        if report.ok(settings.min_success_rate):
+            self._log("DEBUG", f"Плановая полная проверка: {report.summary()}")
+
+        recovered = self._process_service_health(report)
+        self._update_diag_from_report(report)
+        if recovered:
+            # _process_service_health уже запустил восстановление или отложил его.
+            return
+
+        states = self._service_states()
+        core_problem = False
+        for service in ("discord", "youtube"):
+            comps = (states.get(service) or {}).get("components") or {}
+            if any(c.get("state") == health.HealthState.FAILED.value for c in comps.values()):
+                core_problem = True
+        pending = sum(self._service_fail_counts.values())
+        if report.ok(settings.min_success_rate) or (not core_problem and pending == 0):
             if self._fail_streak:
                 self._log("INFO", "Соединение восстановилось")
             self._fail_streak = 0
-            self._publish_services(report)
+            if status := self._refresh_activity():
+                self._activity_status = status
+            note = ""
+            if core_problem:
+                note = " · сбои подтверждаются"
+            self._set_status(
+                STATUS_ACTIVE,
+                f"Обход работает · {report.summary()}{self._service_note(report)}{note}",
+            )
+            self._emit_diagnostics()
+            return
+
+        # Есть подтверждённые/подозреваемые сбои, но порог ещё не достигнут:
+        # не рвём рабочее соединение, только отражаем состояние.
+        if pending:
+            self._set_status(
+                STATUS_ACTIVE,
+                f"Обход работает, есть сбои ({pending}/{settings.fail_threshold}) · "
+                f"{report.summary()}",
+            )
+        else:
             self._set_status(
                 STATUS_ACTIVE,
                 f"Обход работает · {report.summary()}{self._service_note(report)}",
             )
-            return
+        self._emit_diagnostics()
 
-        self._fail_streak += 1
-        self._log(
-            "WARN",
-            f"Проверка целей не пройдена ({self._fail_streak}/{settings.fail_threshold}): "
-            f"{report.summary()}",
-        )
-        if self._fail_streak >= settings.fail_threshold:
-            self._fail_streak = 0
-            self._handle_failure("Целевые ресурсы недоступны при рабочем интернете")
-        else:
-            self._set_status(
-                STATUS_RECONNECTING,
-                f"Проверка не пройдена ({self._fail_streak}/{settings.fail_threshold})",
-            )
-
-    def _handle_failure(self, reason: str) -> None:
+    def _handle_failure(self, reason: str, emergency: bool = False) -> None:
         if self._stop.is_set():
             return
-        if time.monotonic() - self._last_switch_at < 60:
-            self._log(
-                "WARN",
-                "Переключение отложено на минуту: недавно уже меняли стратегию",
-            )
-            self._retry_at = time.monotonic() + 60
+        settings = self.config.settings
+        if self._recovery_in_progress and not emergency:
+            self._log("DEBUG", "Восстановление уже выполняется — повторный запуск пропущен")
             return
-        self._log("WARN", f"Сбой обхода: {reason}")
-        self._set_status(STATUS_RECONNECTING, "Ищу лучшую рабочую стратегию…")
-
-        current = self.current
-        if current is not None:
-            # Чтобы сбойная стратегия не выбиралась снова как «лучшая»,
-            # снимаем флаг ok (оценка и статистика сохраняются).
-            self.config.mark_failure(current.key, reason[:400])
+        status = self._refresh_activity()
+        if not emergency and status.get("protected") and self._check_running():
+            self._deferred_recovery = True
             self._log(
                 "WARN",
-                f"Стратегия «{current.name}» исключена из рейтинга до следующей удачной проверки",
+                f"Сбой ({reason}), но активна защита соединения ({activity.describe(status)}) — "
+                "переключение отложено",
             )
-            self.ratings_changed.emit(self.ratings_view())
-
-        self.winws.kill_all("сбой соединения")
-
-        current_key = current.key if current else None
-        # working_ranked() уже отсортирован по оценке: первой пробуем лучшую.
-        ranked: list[tuple[Strategy, float]] = []
-        for key, entry in self.config.working_ranked():
-            strategy = self._strategy_by_key(key)
-            if strategy is None or strategy.key == current_key:
-                continue
-            ranked.append((strategy, float(entry.get("score") or 0)))
-
-        for strategy, score in ranked:
-            if self._stop.is_set():
+            return
+        now = time.monotonic()
+        if not emergency:
+            interval = settings.min_switch_interval * (2 ** min(self._switch_backoff, 3))
+            elapsed = now - self._last_switch_at
+            if elapsed < interval:
+                wait = int(interval - elapsed)
+                self._log(
+                    "WARN",
+                    f"Переключение отложено на {wait} с (cooldown/backoff {interval} с): "
+                    "недавно уже меняли стратегию",
+                )
+                self._retry_at = now + wait
+                self._deferred_recovery = True
                 return
+        self._recovery_in_progress = True
+        self._deferred_recovery = False
+        self._reconnect_count += 1
+        self._last_failure_reason = reason
+        self._switch_backoff = min(3, self._switch_backoff + 1)
+        self._service_fail_counts.clear()
+        try:
+            self._log("WARN", f"Сбой обхода: {reason}")
+            self._set_status(STATUS_RECONNECTING, "Ищу лучшую рабочую стратегию…")
+
+            current = self.current
+            if current is not None:
+                self.config.record_disconnect(current.key, reason[:400])
+                self._log(
+                    "WARN",
+                    f"Стратегия «{current.name}» исключена из рейтинга до следующей удачной проверки",
+                )
+                self.ratings_changed.emit(self.ratings_view())
+
+            self.winws.kill_all("сбой соединения")
+
+            current_key = current.key if current else None
+            ranked: list[tuple[Strategy, float]] = []
+            for key, entry in self.config.working_ranked():
+                strategy = self._strategy_by_key(key)
+                if strategy is None or strategy.key == current_key:
+                    continue
+                ranked.append((strategy, float(entry.get("score") or 0)))
+
+            for strategy, score in ranked:
+                if self._stop.is_set():
+                    return
+                self._log(
+                    "INFO",
+                    f"Пробую лучшую сохранённую стратегию: {strategy.name} "
+                    f"(оценка {int(round(score))})",
+                )
+                if self._try_strategy(strategy, full=True):
+                    self._notify(
+                        "warning",
+                        "Zapret Manager",
+                        f"Обход восстановлен на стратегии «{strategy.name}»",
+                    )
+                    return
+
+            if ranked:
+                self._log("WARN", "Сохранённые стратегии не отвечают — полный перебор")
+            else:
+                self._log("INFO", "Сохранённых резервных стратегий нет — полный перебор")
+            self._job_benchmark(False, "после сбоя")
+        finally:
+            self._recovery_in_progress = False
+
+    def _update_diag_from_report(self, report: probes.Report) -> None:
+        self._diag_latest.update(
+            {
+                "at": datetime.now().isoformat(timespec="seconds"),
+                "services": self._service_states(),
+                "last_check_summary": report.summary(),
+                "avg_ms": report.avg_ms if report.avg_ms is not None else self._last_avg_ms,
+                "base_ok": report.base_ok,
+            }
+        )
+
+    def _emit_diagnostics(self) -> None:
+        if self._diag_latest:
+            self.diagnostics_updated.emit(dict(self._diag_latest))
+
+    def diag_snapshot(self) -> dict[str, Any]:
+        return dict(self._diag_latest)
+
+    def run_diagnostics(self, mode: str = "full") -> None:
+        self._submit(
+            f"diagnostics-{mode}",
+            lambda: self._job_diagnostics(mode),
+            dedupe=True,
+        )
+
+    def check_discord(self) -> None:
+        self.run_diagnostics("discord")
+
+    def check_youtube(self) -> None:
+        self.run_diagnostics("youtube")
+
+    def restore_working_configuration(self) -> None:
+        self._submit("restore-working", self._job_restore_working, dedupe=True)
+
+    def _job_restore_working(self) -> None:
+        if self._stop.is_set():
+            return
+        key = self.config.last_strategy
+        strategy = self._strategy_by_key(key) if key else None
+        if strategy is None:
+            self._log("WARN", "Нет сохранённой рабочей конфигурации для возврата")
+            self._notify("warning", "Zapret Manager", "Нет сохранённой рабочей конфигурации")
+            return
+        self._log("INFO", f"Возврат к последней рабочей конфигурации: {strategy.name}")
+        self._cancel.clear()
+        self._job_switch(strategy.key)
+
+    def _job_diagnostics(self, mode: str) -> None:
+        if self._stop.is_set():
+            return
+        settings = self.config.settings
+        timeout = min(10.0, max(3.0, settings.request_timeout))
+        snapshot: dict[str, Any] = dict(self._diag_latest)
+        snapshot["checking"] = True
+        self.diagnostics_updated.emit(dict(snapshot))
+        if mode in ("full", "youtube") and self.root is not None:
+            report = probes.check_targets(
+                self.root,
+                timeout,
+                full=True,
+                include_extra=settings.extra_services,
+            )
+            self._last_report = report
+            self._ingest_report(report)
+            snapshot["last_check_summary"] = report.summary()
+            if report.avg_ms is not None:
+                self._last_avg_ms = report.avg_ms
+        elif mode == "quick":
+            report = probes.check_targets(
+                self.root, timeout, full=False, include_extra=False
+            )
+            self._ingest_report(report)
+            snapshot["last_check_summary"] = report.summary()
+        if mode in ("full", "discord"):
+            snapshot["discord_diag"] = discord_diag.check_discord(
+                timeout, deep=(mode == "full")
+            )
+        if mode in ("full", "youtube"):
+            snapshot["youtube_diag"] = youtube.diagnose(
+                timeout, deep=(mode == "full")
+            )
+        if mode == "full":
+            snapshot["route"] = youtube_proxy.diagnose(timeout)
+            snapshot["dns"] = dns_check.check(timeout)
+            self._last_dns_results = list(snapshot["dns"])
+        elif "dns" not in snapshot and self._last_dns_results:
+            snapshot["dns"] = list(self._last_dns_results)
+        snapshot["services"] = self._service_states()
+        snapshot["activity"] = self._refresh_activity()
+        snapshot["network"] = network.current_network_key()
+        snapshot["uptime_s"] = int(time.monotonic() - self._started_mono)
+        snapshot["strategy"] = self.current.name if self.current else ""
+        snapshot["reconnects"] = self._reconnect_count
+        snapshot["last_failure"] = self._last_failure_reason
+        snapshot["last_success_at"] = self._last_success_at
+        snapshot["avg_ms"] = self._last_avg_ms
+        snapshot["process"] = network.process_stats()
+        snapshot["base_ok"] = probes.base_internet_ok()
+        snapshot["winws_pid"] = self.winws.pid
+        snapshot["winws_running"] = self._check_running()
+        snapshot["usque"] = youtube_proxy.status()
+        snapshot["at"] = datetime.now().isoformat(timespec="seconds")
+        snapshot["checking"] = False
+        self._diag_latest = snapshot
+        self.diagnostics_updated.emit(dict(snapshot))
+        if mode in ("full", "discord", "youtube"):
             self._log(
                 "INFO",
-                f"Пробую лучшую сохранённую стратегию: {strategy.name} "
-                f"(оценка {int(round(score))})",
+                f"Диагностика ({mode}): Discord — "
+                f"{str((snapshot.get('discord_diag') or {}).get('state') or '—')}, "
+                f"YouTube — {str((snapshot.get('youtube_diag') or {}).get('state') or '—')}, "
+                f"сводка: {snapshot.get('last_check_summary') or '—'}",
             )
-            if self._try_strategy(strategy, full=True):
-                self._notify(
-                    "warning",
-                    "Zapret Manager",
-                    f"Обход восстановлен на стратегии «{strategy.name}»",
-                )
-                return
-
-        if ranked:
-            self._log("WARN", "Сохранённые стратегии не отвечают — полный перебор")
-        else:
-            self._log("INFO", "Сохранённых резервных стратегий нет — полный перебор")
-        self._job_benchmark(False, "после сбоя")
 
     # ------------------------------------------------------------------ helper
     def dump_status(self) -> dict[str, Any]:

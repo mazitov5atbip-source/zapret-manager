@@ -11,18 +11,23 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import dpapi
+from . import dpapi, rating as rating_mod
 
 
 @dataclass
 class Settings:
     quick_search: bool = True
     watchdog_enabled: bool = True
-    check_interval: int = 20
-    fail_threshold: int = 2
-    request_timeout: float = 4.0
-    bench_wait: float = 2.5
+    check_interval: int = 30
+    fail_threshold: int = 3
+    request_timeout: float = 6.0
+    bench_wait: float = 3.0
     min_success_rate: float = 0.7
+    extended_check_interval: int = 120
+    confirm_retry_delay: float = 7.0
+    min_switch_interval: int = 180
+    protect_active: bool = True
+    protect_manual: bool = False
     start_minimized: bool = True
     autostart: bool = False
     # Дополнительные сервисы: проверка и обход Telegram / WhatsApp / Instagram.
@@ -90,11 +95,14 @@ class Settings:
         return settings
 
     def clamp(self) -> None:
-        self.check_interval = max(10, min(120, int(self.check_interval)))
-        self.fail_threshold = max(1, min(5, int(self.fail_threshold)))
-        self.request_timeout = max(2.0, min(10.0, float(self.request_timeout)))
-        self.bench_wait = max(1.0, min(10.0, float(self.bench_wait)))
+        self.check_interval = max(10, min(300, int(self.check_interval)))
+        self.fail_threshold = max(1, min(10, int(self.fail_threshold)))
+        self.request_timeout = max(2.0, min(15.0, float(self.request_timeout)))
+        self.bench_wait = max(1.0, min(15.0, float(self.bench_wait)))
         self.min_success_rate = max(0.0, min(1.0, float(self.min_success_rate)))
+        self.extended_check_interval = max(30, min(900, int(self.extended_check_interval)))
+        self.confirm_retry_delay = max(2.0, min(30.0, float(self.confirm_retry_delay)))
+        self.min_switch_interval = max(30, min(1800, int(self.min_switch_interval)))
         sites: list[str] = []
         seen: set[str] = set()
         for item in self.custom_sites if isinstance(self.custom_sites, list) else []:
@@ -158,35 +166,50 @@ class Config:
         self.load()
 
     # ------------------------------------------------------------------ load
-    def load(self) -> None:
+    def _parse_file(self, path: Path) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def _apply_loaded(self, raw: dict[str, Any]) -> bool:
         migrated_proxy = False
-        with self._lock:
-            if not self.path.is_file():
-                return
+        self.data["zapret_root"] = str(raw.get("zapret_root") or "")
+        self.data["zapret_version"] = str(raw.get("zapret_version") or "")
+        self.data["last_strategy"] = str(raw.get("last_strategy") or "")
+        self.data["last_update_check"] = str(raw.get("last_update_check") or "")
+        self.data["last_hosts_update"] = str(raw.get("last_hosts_update") or "")
+        self.data["last_ipset_update"] = str(raw.get("last_ipset_update") or "")
+        stored_proxy = str(raw.get("telegram_proxy") or "")
+        if stored_proxy and not stored_proxy.startswith(dpapi.PREFIX):
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError, UnicodeDecodeError):
+                stored_proxy = dpapi.protect(stored_proxy)
+                migrated_proxy = True
+            except OSError:
+                pass
+        self.data["telegram_proxy"] = stored_proxy
+        ratings = raw.get("ratings")
+        self.data["ratings"] = ratings if isinstance(ratings, dict) else {}
+        self.data["settings"] = Settings.from_dict(raw.get("settings")).to_dict()
+        return migrated_proxy
+
+    def load(self) -> None:
+        self.recovered_from_backup = False
+        with self._lock:
+            raw = self._parse_file(self.path)
+            if raw is None:
+                backup_path = self.path.with_name(self.path.name + ".bak")
+                backup_raw = self._parse_file(backup_path)
+                if backup_raw is not None:
+                    raw = backup_raw
+                    self.recovered_from_backup = True
+            if raw is None:
                 return
-            if not isinstance(raw, dict):
-                return
-            self.data["zapret_root"] = str(raw.get("zapret_root") or "")
-            self.data["zapret_version"] = str(raw.get("zapret_version") or "")
-            self.data["last_strategy"] = str(raw.get("last_strategy") or "")
-            self.data["last_update_check"] = str(raw.get("last_update_check") or "")
-            self.data["last_hosts_update"] = str(raw.get("last_hosts_update") or "")
-            self.data["last_ipset_update"] = str(raw.get("last_ipset_update") or "")
-            stored_proxy = str(raw.get("telegram_proxy") or "")
-            if stored_proxy and not stored_proxy.startswith(dpapi.PREFIX):
-                try:
-                    stored_proxy = dpapi.protect(stored_proxy)
-                    migrated_proxy = True
-                except OSError:
-                    pass
-            self.data["telegram_proxy"] = stored_proxy
-            ratings = raw.get("ratings")
-            self.data["ratings"] = ratings if isinstance(ratings, dict) else {}
-            self.data["settings"] = Settings.from_dict(raw.get("settings")).to_dict()
-        if migrated_proxy:
+            migrated_proxy = self._apply_loaded(raw)
+        if self.recovered_from_backup or migrated_proxy:
             self.save()
 
     # ------------------------------------------------------------------ save
@@ -203,6 +226,15 @@ class Config:
                         fh.write(payload)
                         fh.flush()
                         os.fsync(fh.fileno())
+                    # Резервная копия предыдущего валидного конфига для отката.
+                    try:
+                        if self.path.is_file():
+                            backup_path = self.path.with_name(self.path.name + ".bak")
+                            tmp_backup = backup_path.with_name(backup_path.name + ".tmp")
+                            tmp_backup.write_bytes(self.path.read_bytes())
+                            os.replace(tmp_backup, backup_path)
+                    except OSError:
+                        pass
                     os.replace(tmp_name, self.path)
                 finally:
                     if os.path.exists(tmp_name):
@@ -337,6 +369,50 @@ class Config:
             entry["tested_at"] = datetime.now().isoformat(timespec="seconds")
             ratings[key] = entry
             self.save()
+
+    def record_sample(
+        self, key: str, sample: dict[str, Any], connection: bool = False
+    ) -> dict[str, Any]:
+        """Добавляет проверку в историю стратегии и пересчитывает накопительную оценку."""
+        with self._lock:
+            ratings = self.data.setdefault("ratings", {})
+            previous = ratings.get(key) if isinstance(ratings.get(key), dict) else {}
+            now = datetime.now()
+            record = dict(sample)
+            record.setdefault("at", now.isoformat(timespec="seconds"))
+            entry = rating_mod.append_sample(previous, record, now)
+            entry["ok"] = bool(record.get("ok"))
+            if isinstance(record.get("rate"), (int, float)):
+                entry["success_rate"] = round(float(record["rate"]), 3)
+            if isinstance(record.get("avg_ms"), (int, float)):
+                entry["avg_ms"] = int(record["avg_ms"])
+            entry["error"] = str(record.get("error") or "")[:400]
+            entry["tested_at"] = str(record["at"])
+            if entry["ok"]:
+                entry["last_success_at"] = str(record["at"])
+                if connection:
+                    entry["connections"] = int(previous.get("connections") or 0) + 1
+            if record.get("disconnect"):
+                entry["disconnects"] = int(previous.get("disconnects") or 0) + 1
+            ratings[key] = entry
+            self.save()
+            return entry
+
+    def record_disconnect(self, key: str, reason: str = "") -> dict[str, Any]:
+        with self._lock:
+            ratings = self.data.setdefault("ratings", {})
+            previous = ratings.get(key) if isinstance(ratings.get(key), dict) else {}
+            now = datetime.now()
+            entry = rating_mod.record_disconnect(
+                {**previous, "error": reason[:400]}, now
+            )
+            entry["ok"] = False
+            entry["error"] = reason[:400]
+            entry["tested_at"] = now.isoformat(timespec="seconds")
+            entry["disconnects"] = int(previous.get("disconnects") or 0) + 1
+            ratings[key] = entry
+            self.save()
+            return entry
 
     def mark_failure(self, key: str, error: str = "") -> None:
         with self._lock:

@@ -203,6 +203,7 @@ class WinwsManager:
         self._service_checked = False
         self._closed = False
         self._job = None
+        self._pid_file = logs_dir / "winws.pid"
 
     # ------------------------------------------------------------------ paths
     @property
@@ -272,23 +273,58 @@ class WinwsManager:
         self._service_checked = False
 
     # ------------------------------------------------------------- lifecycle
+    def _recorded_pid(self) -> int | None:
+        try:
+            text = self._pid_file.read_text(encoding="utf-8", errors="replace").strip()
+            pid = int(text)
+            return pid if pid > 0 else None
+        except (OSError, ValueError):
+            return None
+
+    def _write_pid_file(self, pid: int) -> None:
+        try:
+            self._pid_file.parent.mkdir(parents=True, exist_ok=True)
+            self._pid_file.write_text(str(int(pid)), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _clear_pid_file(self) -> None:
+        try:
+            self._pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _kill_pid(self, pid: int, label: str) -> bool:
+        if pid <= 0 or pid == os.getpid():
+            return False
+        try:
+            completed = subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid), "/T"],
+                capture_output=True,
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return completed.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
     def kill_all(self, reason: str = "") -> bool:
-        """taskkill /F /IM winws.exe + ожидание полного завершения."""
+        """Завершает только собственные процессы winws (по Popen PID и pid-файлу).
+
+        Не убивает посторонние одноимённые процессы (другой менеджер/служба).
+        """
         with self._lock:
             self._terminate_own()
-            pids = winws_pids()
-            if not pids:
-                return True
-            suffix = f" ({reason})" if reason else ""
-            self._log("INFO", f"Завершаю winws.exe: PID {', '.join(map(str, pids))}{suffix}")
-            _run_hidden(["taskkill", "/F", "/IM", "winws.exe", "/T"])
-            _run_hidden(["taskkill", "/F", "/IM", "winws2.exe", "/T"])
-            for _ in range(30):
-                if not winws_pids():
-                    return True
-                time.sleep(0.1)
-            self._log("WARN", "winws.exe не завершился за 3 секунды")
-            return False
+            orphan = self._recorded_pid()
+            if orphan is not None:
+                processes = {item.pid: item.name.lower() for item in list_processes()}
+                name = processes.get(orphan, "")
+                if name in ("winws.exe", "winws2.exe"):
+                    suffix = f" ({reason})" if reason else ""
+                    self._log("INFO", f"Завершаю свой winws.exe PID {orphan}{suffix}")
+                    self._kill_pid(orphan, "winws")
+                self._clear_pid_file()
+            return True
 
     def _terminate_own(self) -> None:
         proc = self._proc
@@ -304,6 +340,7 @@ class WinwsManager:
                     pass
         self._proc = None
         self._current = None
+        self._clear_pid_file()
         if self._log_file is not None:
             try:
                 self._log_file.close()
@@ -313,18 +350,15 @@ class WinwsManager:
 
     def stop(self) -> None:
         with self._lock:
-            self._terminate_own()
-            if winws_pids():
-                self.kill_all("остановка")
+            self.kill_all("остановка")
 
     def close(self) -> None:
-        """Запрещает новые запуски и гарантированно убивает winws.exe."""
+        """Запрещает новые запуски и завершает только собственный winws.exe."""
         with self._lock:
             self._closed = True
             self._terminate_own()
             self._close_job()
-            if winws_pids():
-                self.kill_all("закрытие приложения")
+            self.kill_all("закрытие приложения")
 
     def is_running(self) -> bool:
         proc = self._proc
@@ -434,6 +468,7 @@ class WinwsManager:
                 raise WinwsError(f"Не удалось запустить winws.exe: {exc}") from exc
 
             self._current = strategy
+            self._write_pid_file(self._proc.pid)
             self._assign_job(self._proc)
             self._log(
                 "DEBUG",

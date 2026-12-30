@@ -252,12 +252,44 @@ def download(
     raise UpdaterError(f"Не удалось скачать обновление: {last_error}")
 
 
+def _safe_extract(zf: zipfile.ZipFile, destination: Path) -> None:
+    """Безопасная распаковка: без path traversal, абсолютных путей и бомб."""
+    root = destination.resolve()
+    total = 0
+    count = 0
+    for info in zf.infolist():
+        name = info.filename.replace("\\", "/")
+        parts = [part for part in name.split("/") if part not in ("", ".")]
+        if (
+            name.startswith("/")
+            or ":" in name
+            or any(part == ".." for part in parts)
+            or not parts
+        ):
+            raise UpdaterError(f"небезопасный путь в архиве: {info.filename!r}")
+        target = (root.joinpath(*parts)).resolve()
+        if not target.is_relative_to(root):
+            raise UpdaterError(f"путь за пределами папки: {info.filename!r}")
+        count += 1
+        total += int(info.file_size or 0)
+        if count > 5000 or total > 500 * 1024 * 1024:
+            raise UpdaterError("архив слишком большой (защита от zip-бомбы)")
+        if info.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src, target.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=128 * 1024)
+
+
 def extract(archive: Path, destination: Path) -> Path:
     """Распаковывает архив и находит корень с bin/winws.exe."""
     destination.mkdir(parents=True, exist_ok=True)
     try:
         with zipfile.ZipFile(archive) as zf:
-            zf.extractall(destination)
+            _safe_extract(zf, destination)
+    except UpdaterError:
+        raise
     except (OSError, zipfile.BadZipFile) as exc:
         raise UpdaterError(f"Не удалось распаковать архив: {exc}") from exc
 

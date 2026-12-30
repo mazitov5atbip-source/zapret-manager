@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QUrl
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGraphicsOpacityEffect,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -88,7 +89,7 @@ class MainWindow(QMainWindow):
         self._zapret_update: str | None = None
         self._manager_update: str | None = None
 
-        self.setWindowTitle(f"{APP_NAME} {APP_VERSION} — обход DPI")
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION} Stable Beta — обход DPI")
         self.setWindowIcon(tray_icon)
         self.resize(980, 690)
         self.setMinimumSize(960, 620)
@@ -100,6 +101,7 @@ class MainWindow(QMainWindow):
         self._update_status(controller.status, controller.status_detail)
         self._update_strategy(controller.current_name)
         self._refresh_table()
+        self._on_diagnostics_updated(self.controller.diag_snapshot())
 
     # -------------------------------------------------------------------- ui
     def _build_ui(self) -> None:
@@ -111,7 +113,7 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel(f"{APP_NAME} {APP_VERSION}")
+        title = QLabel(f"{APP_NAME} {APP_VERSION} · Stable Beta")
         title.setObjectName("appTitle")
         subtitle = QLabel("обход DPI")
         subtitle.setObjectName("footer")
@@ -283,9 +285,9 @@ class MainWindow(QMainWindow):
         programs_layout.addWidget(self.bcu_cancel_button)
         self.addon_catalog_button = QPushButton("Каталог дополнений…")
         programs_layout.addWidget(self.addon_catalog_button)
-        self.booster_button = QPushButton("Игровой бустер (GearUP / Netch)…")
+        self.booster_button = QPushButton("Дополнения (GearUP / Netch / BCU)…")
         self.booster_button.setToolTip(
-            "Игровые ускорители: официальный GearUP Booster и открытый аналог Netch (GitHub)"
+            "Дополнительные утилиты: GearUP Booster, Netch, BCU и каталог дополнений"
         )
         programs_layout.addWidget(self.booster_button)
         side.addWidget(programs_box)
@@ -317,9 +319,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_strategies_tab(), "Стратегии")
         self.tabs.addTab(self._build_logs_tab(), "Логи")
         self.tabs.addTab(self._build_settings_tab(), "Настройки")
-        self.tabs.addTab(self._build_booster_tab(), "Бустер")
+        self.tabs.addTab(self._build_booster_tab(), "Дополнения")
+        self.tabs.addTab(self._build_diagnostics_tab(), "Диагностика")
         self.tabs.tabBar().hide()
-        self.tabs.currentChanged.connect(lambda _index: self._update_menu_state())
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self._tab_anim: QPropertyAnimation | None = None
+        self._tab_effect: QGraphicsOpacityEffect | None = None
         right_layout.addWidget(self.tabs, 1)
 
         footer_row = QHBoxLayout()
@@ -352,6 +357,229 @@ class MainWindow(QMainWindow):
         self._refresh_hosts_status()
         self._refresh_ipset_status()
         self._refresh_sites_menu()
+
+    def _build_diagnostics_tab(self) -> QWidget:
+        content = QWidget()
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(10)
+        intro = QLabel(
+            "Реальные измерения: Discord API/Gateway WebSocket/CDN, YouTube (страница, превью, "
+            "видеосерверы, ссылка yt-dlp, медиаданные), DNS, маршрут WARP/прямой, "
+            "состояние процессов и ресурсы. Голосовой канал Discord без клиента — UNKNOWN."
+        )
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self.diag_quick_button = QPushButton("Быстрая проверка")
+        self.diag_full_button = QPushButton("Полная диагностика")
+        self.diag_full_button.setObjectName("primary")
+        self.diag_discord_button = QPushButton("Проверить Discord")
+        self.diag_youtube_button = QPushButton("Проверить YouTube")
+        for button in (
+            self.diag_quick_button,
+            self.diag_full_button,
+            self.diag_discord_button,
+            self.diag_youtube_button,
+        ):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        outer.addLayout(buttons)
+
+        buttons2 = QHBoxLayout()
+        buttons2.setSpacing(6)
+        self.diag_reconnect_button = QPushButton("Восстановить соединение")
+        self.diag_restore_button = QPushButton("Вернуть рабочую конфигурацию")
+        self.diag_export_button = QPushButton("Экспорт диагностики")
+        for button in (
+            self.diag_reconnect_button,
+            self.diag_restore_button,
+            self.diag_export_button,
+        ):
+            buttons2.addWidget(button)
+        buttons2.addStretch(1)
+        outer.addLayout(buttons2)
+
+        def make_box(title: str) -> tuple[QGroupBox, QLabel]:
+            box = QGroupBox(title)
+            layout = QVBoxLayout(box)
+            layout.setContentsMargins(12, 12, 12, 12)
+            label = QLabel("Нет данных — нажмите кнопку проверки.")
+            label.setObjectName("footer")
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(label)
+            outer.addWidget(box)
+            return box, label
+
+        self.diag_summary_box, self.diag_summary_label = make_box("Сводка")
+        self.diag_services_box, self.diag_services_label = make_box("Сервисы и компоненты")
+        self.diag_discord_box, self.diag_discord_label = make_box("Discord")
+        self.diag_youtube_box, self.diag_youtube_label = make_box("YouTube и видеопоток")
+        self.diag_dns_box, self.diag_dns_label = make_box("DNS")
+        self.diag_route_box, self.diag_route_label = make_box("Маршрут и прокси")
+        self.diag_process_box, self.diag_process_label = make_box("Процессы и ресурсы")
+        outer.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll
+
+    def _on_tab_changed(self, index: int) -> None:
+        self._update_menu_state()
+        self._animate_tab(index)
+
+    def _animate_tab(self, index: int) -> None:
+        if not self.isVisible() or self.windowState() & Qt.WindowState.WindowMinimized:
+            return
+        widget = self.tabs.widget(index)
+        if widget is None:
+            return
+        try:
+            effect = QGraphicsOpacityEffect(widget)
+            widget.setGraphicsEffect(effect)
+            animation = QPropertyAnimation(effect, b"opacity", widget)
+            animation.setDuration(180)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+            animation.finished.connect(lambda w=widget: w.setGraphicsEffect(None))
+            self._tab_effect = effect
+            self._tab_anim = animation
+            animation.start()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_diagnostics_updated(self, data: object) -> None:
+        if not hasattr(self, "diag_summary_label"):
+            return
+        if not isinstance(data, dict) or not data:
+            self.diag_summary_label.setText("Нет данных — нажмите кнопку проверки.")
+            return
+        if data.get("checking"):
+            self.diag_summary_label.setText("Выполняется проверка…")
+            return
+        labels = {
+            "healthy": "HEALTHY", "degraded": "DEGRADED", "failed": "FAILED",
+            "unknown": "UNKNOWN", "checking": "CHECKING",
+        }
+        def st(value: object) -> str:
+            key = str(value or "unknown")
+            return labels.get(key, key)
+        uptime = int(data.get("uptime_s") or 0)
+        hours, rem = divmod(uptime, 3600)
+        minutes, seconds = divmod(rem, 60)
+        summary_lines = [
+            f"Время: {data.get('at') or '—'}",
+            f"Стратегия: {data.get('strategy') or '—'}",
+            f"Аптайм: {hours} ч {minutes} мин {seconds} с · переподключений: {data.get('reconnects', 0)}",
+            f"Последняя успешная проверка: {data.get('last_success_at') or '—'}",
+            f"Последняя причина сбоя: {data.get('last_failure') or '—'}",
+            f"Средняя задержка: {data.get('avg_ms') if data.get('avg_ms') is not None else '—'} мс · "
+            f"базовый интернет: {'есть' if data.get('base_ok') else 'НЕТ'}",
+            f"Проверка: {data.get('last_check_summary') or '—'}",
+            f"Защита соединения: {self._diag_activity_text(data.get('activity'))}",
+        ]
+        self.diag_summary_label.setText("\n".join(summary_lines))
+
+        services = data.get("services") or {}
+        svc_lines = []
+        for name, info in services.items():
+            if not isinstance(info, dict):
+                continue
+            svc_lines.append(f"{name}: {st(info.get('state'))} — {info.get('detail') or ''}")
+            for comp_name, comp in (info.get("components") or {}).items():
+                ms = comp.get("ms")
+                ms_text = f", {ms} мс" if ms is not None else ""
+                detail = f" — {comp.get('detail')}" if comp.get("detail") else ""
+                svc_lines.append(f"   • {comp_name}: {st(comp.get('state'))}{ms_text}{detail}")
+        self.diag_services_label.setText("\n".join(svc_lines) or "Нет данных.")
+
+        dc = data.get("discord_diag")
+        if isinstance(dc, dict):
+            lines = [f"Итог: {st(dc.get('state'))}"]
+            for comp in (dc.get("components") or {}).values():
+                if isinstance(comp, dict):
+                    ms = comp.get("ms")
+                    lines.append(
+                        f"• {comp.get('label')}: {st(comp.get('state'))}"
+                        + (f", {ms} мс" if ms is not None else "")
+                        + (f" — {comp.get('error')}" if comp.get("error") else "")
+                    )
+            self.diag_discord_label.setText("\n".join(lines))
+        else:
+            self.diag_discord_label.setText("Нет данных — нажмите «Проверить Discord» или «Полная диагностика».")
+
+        yt = data.get("youtube_diag")
+        if isinstance(yt, dict):
+            lines = [f"Итог: {st(yt.get('state'))} · трафик проверки: {yt.get('bytes', 0)} байт"]
+            for comp in (yt.get("components") or {}).values():
+                if isinstance(comp, dict):
+                    ms = comp.get("ms")
+                    extra = ""
+                    if comp.get("bytes"):
+                        extra += f", {comp.get('bytes')} байт"
+                    if comp.get("speed_kbps"):
+                        extra += f", {comp.get('speed_kbps')} КБ/с"
+                    if comp.get("segments_total"):
+                        extra += f", фрагменты {comp.get('segments_ok', 0)}/{comp.get('segments_total')}"
+                    if comp.get("ttfb_ms") is not None:
+                        extra += f", TTFB {comp.get('ttfb_ms')} мс"
+                    lines.append(
+                        f"• {comp.get('label')}: {st(comp.get('state'))}"
+                        + (f", {ms} мс" if ms is not None else "")
+                        + extra
+                        + (f" — {comp.get('error')}" if comp.get("error") else "")
+                    )
+            self.diag_youtube_label.setText("\n".join(lines))
+        else:
+            self.diag_youtube_label.setText("Нет данных — нажмите «Проверить YouTube» или «Полная диагностика».")
+
+        dns = data.get("dns")
+        if isinstance(dns, list) and dns:
+            lines = []
+            for item in dns:
+                lines.append(
+                    f"• {item.get('name')} ({item.get('host')}): {item.get('status')} · "
+                    f"системный DNS: {', '.join(item.get('system') or []) or '—'} · "
+                    f"DoH: {', '.join(item.get('doh') or []) or '—'}"
+                )
+            self.diag_dns_label.setText("\n".join(lines))
+        else:
+            self.diag_dns_label.setText("Нет данных — нажмите «Полная диагностика».")
+
+        route = data.get("route")
+        if isinstance(route, dict):
+            self.diag_route_label.setText(
+                f"Активный маршрут: {route.get('route')} ({st(route.get('state'))})\n"
+                f"Прямой YouTube: {'доступен' if route.get('direct_ok') else 'недоступен'} · "
+                f"SOCKS5: {'OK' if route.get('socks_ok') else 'нет'} · "
+                f"PAC: {'OK' if route.get('pac_ok') else 'нет'} · "
+                f"usque: {'запущен' if route.get('usque_running') else 'не запущен'}\n"
+                f"Политика PAC у браузеров: {', '.join(route.get('policy_applied') or []) or 'не применена'}"
+            )
+        else:
+            self.diag_route_label.setText("Нет данных — нажмите «Полная диагностика».")
+
+        proc = data.get("process") or {}
+        usque = data.get("usque") or {}
+        self.diag_process_label.setText(
+            f"winws: {'PID ' + str(data.get('winws_pid')) if data.get('winws_running') else 'не запущен'}\n"
+            f"usque: enabled={usque.get('enabled')}, port={usque.get('port')}, transport={usque.get('transport') or '—'}\n"
+            f"Процесс менеджера: RAM {proc.get('ram_mb', 0)} МБ · CPU {proc.get('cpu_percent', 0)}% · "
+            f"потоков: {proc.get('threads', 0)} · сеть: {data.get('network') or '—'}"
+        )
+
+    @staticmethod
+    def _diag_activity_text(value: object) -> str:
+        if not isinstance(value, dict) or not value.get("protected"):
+            return "не активна"
+        return "; ".join(str(item) for item in (value.get("reasons") or [])) or "активна"
 
     def _build_booster_tab(self) -> QWidget:
         content = QWidget()
@@ -1008,6 +1236,27 @@ class MainWindow(QMainWindow):
         ipset_layout.addLayout(ipset_row)
         outer.addWidget(ipset_box)
 
+        protection_box = QGroupBox("Защита активного соединения")
+        protection_layout = QVBoxLayout(protection_box)
+        protection_layout.setSpacing(6)
+        protection_note = QLabel(
+            "Во время полноэкранной игры и активного голосового чата Discord "
+            "необязательные переключения стратегии, перебор и автообновления откладываются, "
+            "чтобы не оборвать рабочее соединение. Аварийный перезапуск упавшего winws остаётся."
+        )
+        protection_note.setObjectName("footer")
+        protection_note.setWordWrap(True)
+        protection_layout.addWidget(protection_note)
+        self.protect_active_check = QCheckBox(
+            "Автоматически защищать активное соединение (игра/голос Discord)"
+        )
+        self.protect_manual_check = QCheckBox(
+            "Ручная защита соединения (не переключать стратегию)"
+        )
+        protection_layout.addWidget(self.protect_active_check)
+        protection_layout.addWidget(self.protect_manual_check)
+        outer.addWidget(protection_box)
+
         info_box = QGroupBox("Служебное")
         info_layout = QVBoxLayout(info_box)
         self.config_label = QLabel()
@@ -1105,6 +1354,8 @@ class MainWindow(QMainWindow):
         self.auto_update_check.toggled.connect(self._mark_settings_dirty)
         self.hosts_auto_check.toggled.connect(self._mark_settings_dirty)
         self.ipset_auto_check.toggled.connect(self._mark_settings_dirty)
+        self.protect_active_check.toggled.connect(self._mark_settings_dirty)
+        self.protect_manual_check.toggled.connect(self._mark_settings_dirty)
         self.autostart_check.toggled.connect(self._on_autostart_toggled)
         self.youtube_ws_combo.currentIndexChanged.connect(self._mark_settings_dirty)
         self.notify_errors_check.toggled.connect(self._mark_settings_dirty)
@@ -1135,6 +1386,19 @@ class MainWindow(QMainWindow):
         self.hosts_source_button.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(flowseal_hosts.PAGE_URL))
         )
+        self.diag_quick_button.clicked.connect(
+            lambda: self.controller.run_diagnostics("quick")
+        )
+        self.diag_full_button.clicked.connect(
+            lambda: self.controller.run_diagnostics("full")
+        )
+        self.diag_discord_button.clicked.connect(self.controller.check_discord)
+        self.diag_youtube_button.clicked.connect(self.controller.check_youtube)
+        self.diag_reconnect_button.clicked.connect(self.controller.reconnect)
+        self.diag_restore_button.clicked.connect(
+            self.controller.restore_working_configuration
+        )
+        self.diag_export_button.clicked.connect(self._collect_diagnostics)
         self.ipset_update_button.clicked.connect(self._ipset_update_action)
         self.ipset_source_button.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(ipset_sync.PAGE_URL))
@@ -1147,6 +1411,7 @@ class MainWindow(QMainWindow):
         self.controller.netch_changed.connect(self._on_netch_changed)
         self.controller.hosts_sync_finished.connect(self._on_hosts_sync_finished)
         self.controller.ipset_sync_finished.connect(self._on_ipset_sync_finished)
+        self.controller.diagnostics_updated.connect(self._on_diagnostics_updated)
         self.controller.gearup_drivers_changed.connect(
             lambda _drivers: self._refresh_gearup()
         )
@@ -1190,6 +1455,8 @@ class MainWindow(QMainWindow):
             self.auto_update_check,
             self.hosts_auto_check,
             self.ipset_auto_check,
+            self.protect_active_check,
+            self.protect_manual_check,
             self.youtube_ws_combo,
             self.notify_errors_check,
             self.notify_fullscreen_check,
@@ -1216,6 +1483,8 @@ class MainWindow(QMainWindow):
             self.auto_update_check.setChecked(settings.auto_update)
             self.hosts_auto_check.setChecked(settings.hosts_auto_update)
             self.ipset_auto_check.setChecked(settings.ipset_auto_update)
+            self.protect_active_check.setChecked(settings.protect_active)
+            self.protect_manual_check.setChecked(settings.protect_manual)
             index = self.youtube_ws_combo.findData(settings.youtube_ws)
             if index >= 0:
                 self.youtube_ws_combo.setCurrentIndex(index)
@@ -1270,6 +1539,8 @@ class MainWindow(QMainWindow):
             auto_update=self.auto_update_check.isChecked(),
             hosts_auto_update=self.hosts_auto_check.isChecked(),
             ipset_auto_update=self.ipset_auto_check.isChecked(),
+            protect_active=self.protect_active_check.isChecked(),
+            protect_manual=self.protect_manual_check.isChecked(),
             youtube_ws=self.youtube_ws_combo.currentData(),
             notify_errors_only=self.notify_errors_check.isChecked(),
             notify_fullscreen=self.notify_fullscreen_check.isChecked(),
@@ -1353,9 +1624,12 @@ class MainWindow(QMainWindow):
         logs = menu.addAction("Логи")
         logs.setCheckable(True)
         logs.setChecked(current == 1)
-        booster = menu.addAction("Бустер (GearUP / Netch)")
+        booster = menu.addAction("Дополнения (GearUP / Netch / BCU)")
         booster.setCheckable(True)
         booster.setChecked(current == 3)
+        diagnostics_action = menu.addAction("Диагностика")
+        diagnostics_action.setCheckable(True)
+        diagnostics_action.setChecked(current == 4)
         chosen = menu.exec(
             self.menu_button.mapToGlobal(self.menu_button.rect().bottomRight())
         )
@@ -1367,9 +1641,11 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentIndex(1)
         elif chosen == booster:
             self.tabs.setCurrentIndex(3)
+        elif chosen == diagnostics_action:
+            self.tabs.setCurrentIndex(4)
 
     def _update_menu_state(self) -> None:
-        names = {0: "Стратегии", 1: "Логи", 2: "Настройки", 3: "Бустер"}
+        names = {0: "Стратегии", 1: "Логи", 2: "Настройки", 3: "Дополнения", 4: "Диагностика"}
         current = names.get(self.tabs.currentIndex())
         if current:
             self.menu_button.setToolTip(f"Меню (открыто: {current})")
@@ -1996,21 +2272,46 @@ class MainWindow(QMainWindow):
 
     def _update_services(self, groups: object) -> None:
         data = groups if isinstance(groups, dict) else {}
+        styles = {
+            "healthy": ("#22c55e", "#f0fdf4", "работает"),
+            "degraded": ("#eab308", "#fefce8", "работает частично"),
+            "failed": ("#ef4444", "#fef2f2", "недоступен"),
+            "unknown": ("#cbd5e1", "#f8fafc", "нет данных"),
+            "checking": ("#3b82f6", "#eff6ff", "проверка…"),
+        }
         for key, label in self.service_labels.items():
-            state = data.get(key)
-            if state is None:
-                border, background, text = "#cbd5e1", "#f8fafc", "нет данных"
-            elif state:
-                border, background, text = "#22c55e", "#f0fdf4", "доступен"
-            else:
-                border, background, text = "#94a3b8", "#f1f5f9", "недоступен"
+            entry = data.get(key)
+            state = None
+            detail = "нет данных"
+            if isinstance(entry, dict):
+                state = str(entry.get("state") or "unknown")
+                detail = str(entry.get("detail") or "")
+                comps = entry.get("components") or {}
+                if isinstance(comps, dict) and comps:
+                    parts = []
+                    for name, comp in comps.items():
+                        if isinstance(comp, dict):
+                            parts.append(
+                                f"{name}: {comp.get('state')}"
+                                + (f" ({comp.get('detail')})" if comp.get("detail") else "")
+                            )
+                    if parts:
+                        detail = detail + "\n" + "\n".join(parts)
+            elif isinstance(entry, bool):
+                state = "healthy" if entry else "failed"
+            elif entry is None:
+                state = "unknown"
+            border, background, text = styles.get(state or "unknown", styles["unknown"])
             label.setStyleSheet(
-                f"background:{background}; "
-                f"border:3px solid {border}; border-radius:23px;"
+                f"background:{background}; border:3px solid {border}; border-radius:23px;"
             )
-            label.setPixmap(brand_icons.service_pixmap(key, 26, state))
+            label.setPixmap(
+                brand_icons.service_pixmap(
+                    key, 26, False if state in ("failed", "unknown") else None
+                )
+            )
             title = self._service_titles.get(key, key)
-            label.setToolTip(f"{title}: {text}")
+            label.setToolTip(f"{title}: {text}\n{detail}")
 
     def start_full_benchmark(self) -> None:
         answer = QMessageBox.question(

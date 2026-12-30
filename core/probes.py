@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.client
 import queue
 import re
@@ -15,7 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import youtube as youtube_probe
+from . import discord_diag, health, youtube as youtube_probe
+from .health import HealthState
 
 _TARGET_RE = re.compile(r'^\s*([A-Za-z0-9_]+)\s*=\s*"([^"]+)"')
 _RESOLVE_LOCK = threading.Lock()
@@ -30,11 +32,12 @@ VIDEO_CDN_TAG = "YTCDN:"
 VIDEO_DATA_TAG = "YTDATA:"
 VIDEO_TAGS = (VIDEO_CDN_TAG, VIDEO_DATA_TAG)
 
+WS_GATEWAY_TAG = "WS:discord-gateway"
 DEFAULT_PROBES: tuple[tuple[str, str, str, bool], ...] = (
     # (имя, url, группа, критичный)
     ("Discord API", "https://discord.com/api/v10/gateway", "discord", True),
-    ("Discord Gateway", "https://gateway.discord.gg", "discord", False),
-    ("Discord CDN", "https://cdn.discordapp.com", "discord", False),
+    ("Discord Gateway", WS_GATEWAY_TAG, "discord", True),
+    ("Discord CDN", discord_diag.CDN_IMAGE_URL, "discord", False),
     ("YouTube", "https://www.youtube.com", "youtube", True),
     ("YouTube Images", "https://i.ytimg.com", "youtube", True),
     ("YouTube Video CDN", VIDEO_CDN_TAG, "youtube", True),
@@ -97,6 +100,19 @@ class ProbeResult:
     ms: int | None = None
     status: int | None = None
     error: str = ""
+    state: str = ""
+    error_code: str = ""
+    bytes: int = 0
+    ttfb_ms: int | None = None
+    speed_kbps: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.state:
+            self.state = HealthState.HEALTHY.value if self.ok else HealthState.FAILED.value
+
+    @property
+    def applicable(self) -> bool:
+        return self.state not in (HealthState.UNKNOWN.value, HealthState.CHECKING.value)
 
 
 @dataclass
@@ -109,16 +125,29 @@ class Report:
         return len(self.results)
 
     @property
+    def known(self) -> list[ProbeResult]:
+        return [item for item in self.results if item.applicable]
+
+    @property
     def succeeded(self) -> int:
-        return sum(1 for item in self.results if item.ok)
+        return sum(
+            1
+            for item in self.known
+            if item.ok and item.state in (HealthState.HEALTHY.value, HealthState.DEGRADED.value)
+        )
 
     @property
     def success_rate(self) -> float:
-        return (self.succeeded / self.total) if self.total else 0.0
+        known = self.known
+        return (self.succeeded / len(known)) if known else 0.0
 
     @property
     def latencies(self) -> list[int]:
-        return [item.ms for item in self.results if item.ok and item.ms is not None]
+        return [
+            item.ms
+            for item in self.results
+            if item.ok and item.state == HealthState.HEALTHY.value and item.ms is not None
+        ]
 
     @property
     def avg_ms(self) -> int | None:
@@ -128,11 +157,31 @@ class Report:
     @property
     def critical_ok(self) -> bool:
         critical = [item for item in self.results if item.critical]
-        return bool(critical) and all(item.ok for item in critical)
+        failed = [item for item in critical if item.state == HealthState.FAILED.value]
+        if failed:
+            return False
+        if not any(item.applicable for item in critical):
+            return False
+        return all(
+            item.ok
+            for item in critical
+            if item.applicable and item.state != HealthState.DEGRADED.value
+        )
 
     def group_ok(self, group: str) -> bool:
         items = [item for item in self.results if item.group == group]
         return bool(items) and any(item.ok for item in items)
+
+    def group_state(self, group: str) -> HealthState:
+        items = [item for item in self.results if item.group == group]
+        if not items:
+            return HealthState.UNKNOWN
+        if any(item.state == HealthState.CHECKING.value for item in items) and not any(
+            item.state in (HealthState.HEALTHY.value, HealthState.DEGRADED.value, HealthState.FAILED.value)
+            for item in items
+        ):
+            return HealthState.CHECKING
+        return health.combine([item.state for item in items])
 
     @property
     def score(self) -> int:
@@ -141,24 +190,44 @@ class Report:
         return max(0, int(round(raw)))
 
     def ok(self, min_rate: float = 0.7) -> bool:
+        known = self.known
+        if not known:
+            return False
+        # Пропущенная/неизвестная критичная проверка не считается успехом.
+        if any(
+            item.critical and item.state == HealthState.UNKNOWN.value
+            for item in self.results
+        ):
+            return False
         return self.critical_ok and self.success_rate >= min_rate
 
     def failures(self) -> list[ProbeResult]:
-        return [item for item in self.results if not item.ok]
+        return [
+            item
+            for item in self.results
+            if not item.ok and item.state != HealthState.UNKNOWN.value
+        ]
 
     def missing_services(self) -> list[str]:
-        """Какие из дополнительных сервисов целиком недоступны."""
+        """Сервисы, у которых есть подтверждённый сбой (UNKNOWN не считается сбоем)."""
         missing: list[str] = []
         for group, label in SERVICE_LABELS.items():
             items = [item for item in self.results if item.group == group]
-            if items and not any(item.ok for item in items):
+            if not items:
+                continue
+            states = {item.state for item in items}
+            if any(s in (HealthState.HEALTHY.value, HealthState.DEGRADED.value, HealthState.CHECKING.value) for s in states):
+                continue
+            if HealthState.FAILED.value in states:
                 missing.append(label)
         return missing
 
     def summary(self) -> str:
         rate = int(round(self.success_rate * 100))
         avg = f", {self.avg_ms} мс" if self.avg_ms is not None else ""
-        return f"{rate}% ({self.succeeded}/{self.total}){avg}"
+        unknown = sum(1 for item in self.results if item.state == HealthState.UNKNOWN.value)
+        extra = f", неизвестно: {unknown}" if unknown else ""
+        return f"{rate}% ({self.succeeded}/{len(self.known)}){avg}{extra}"
 
 
 _VIDEO_HOST_CACHE: dict[str, float | str] = {"at": 0.0, "host": ""}
@@ -213,12 +282,14 @@ def _video_cdn_probe(timeout: float) -> ProbeResult:
     host = _youtube_cdn_host(timeout)
     if not host:
         reason = _VIDEO_HOST_ERROR or "неизвестная ошибка"
+        # Пропуск проверки — не успех и не подтверждённый сбой.
         return ProbeResult(
             name="YouTube Video CDN",
             url=VIDEO_CDN_TAG,
             group="youtube",
             critical=True,
-            ok=True,
+            ok=False,
+            state=HealthState.UNKNOWN.value,
             error=f"CDN не определён ({reason}) — проверка пропущена",
         )
     url = f"https://{host}/"
@@ -246,6 +317,10 @@ def _video_cdn_probe(timeout: float) -> ProbeResult:
             if attempt == 1:
                 time.sleep(0.4)
     elapsed = int((time.perf_counter() - started) * 1000)
+    detail = _short_error(last_error) if last_error else "неизвестная ошибка"
+    code = ""
+    if last_error is not None:
+        _, code, _ = youtube_probe._classify_exc(last_error)
     return ProbeResult(
         name="YouTube Video CDN",
         url=url,
@@ -253,7 +328,53 @@ def _video_cdn_probe(timeout: float) -> ProbeResult:
         critical=True,
         ok=False,
         ms=elapsed,
-        error=_short_error(last_error) if last_error else "неизвестная ошибка",
+        error=detail,
+        error_code=code,
+    )
+
+
+def _video_data_probe(timeout: float) -> ProbeResult:
+    """Фактическая загрузка фрагмента видео через youtube.check_media."""
+    media = youtube_probe.check_media(timeout=max(timeout, 6.0), segments=1)
+    state = media.state
+    if state == HealthState.HEALTHY.value:
+        return ProbeResult(
+            name="YouTube Video Data",
+            url=VIDEO_DATA_TAG,
+            group="youtube",
+            critical=True,
+            ok=True,
+            ms=media.avg_ms,
+            state=state,
+            bytes=media.bytes,
+            ttfb_ms=media.ttfb_ms,
+            speed_kbps=media.speed_kbps,
+            error="",
+        )
+    if state == HealthState.UNKNOWN.value:
+        return ProbeResult(
+            name="YouTube Video Data",
+            url=VIDEO_DATA_TAG,
+            group="youtube",
+            critical=True,
+            ok=False,
+            state=state,
+            error_code=media.error_code or "yt-dlp",
+            error=media.error or "проверка пропущена (URL не получен)",
+        )
+    return ProbeResult(
+        name="YouTube Video Data",
+        url=VIDEO_DATA_TAG,
+        group="youtube",
+        critical=True,
+        ok=False,
+        ms=media.avg_ms,
+        state=state,
+        error_code=media.error_code,
+        bytes=media.bytes,
+        ttfb_ms=media.ttfb_ms,
+        speed_kbps=media.speed_kbps,
+        error=media.error or media.error_code or "ошибка загрузки",
     )
 
 
@@ -558,6 +679,12 @@ def check_site(
     return last_ok, last_ms, last_detail, last_category
 
 
+def reset_base_cache() -> None:
+    global _BASE_CACHE
+    with _RESOLVE_LOCK:
+        _BASE_CACHE = (-1e9, False)
+
+
 def base_internet_ok(timeout: float = 2.0, cache_seconds: float = 4.0) -> bool:
     """Проверка наличия интернета по TCP до публичных DNS (не ICMP)."""
     global _BASE_CACHE
@@ -608,50 +735,49 @@ def _run_parallel(
     timeout: float,
     runner: Callable[[ProbeSpec, float], ProbeResult],
 ) -> list[ProbeResult]:
-    """Параллельный запуск проб в daemon-потоках с общим дедлайном."""
+    """Параллельный запуск проб в ограниченном пуле потоков (не более 12)."""
+    if not specs:
+        return []
+    workers = min(12, len(specs))
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="zm-probe"
+    )
+    futures: dict[concurrent.futures.Future[ProbeResult], int] = {}
+    for index, spec in enumerate(specs):
+        try:
+            futures[executor.submit(runner, spec, timeout)] = index
+        except RuntimeError:
+            pass
+
+    def _safe(index: int, spec: ProbeSpec, result: ProbeResult | None, error: str = "") -> ProbeResult:
+        if result is not None:
+            return result
+        return ProbeResult(
+            name=spec.name,
+            url=spec.url,
+            group=spec.group,
+            critical=spec.critical,
+            ok=False,
+            error=error or "ошибка проверки",
+        )
+
     results: dict[int, ProbeResult] = {}
-    output: queue.Queue[tuple[int, ProbeResult]] = queue.Queue()
-
-    def work(index: int, spec: ProbeSpec) -> None:
+    deadline = timeout * 1.6 + 1.0
+    done, pending = concurrent.futures.wait(futures, timeout=deadline)
+    for future in done:
+        index = futures[future]
+        spec = specs[index]
         try:
-            output.put((index, runner(spec, timeout)))
+            results[index] = future.result()
         except Exception as exc:  # noqa: BLE001
-            output.put(
-                (
-                    index,
-                    ProbeResult(
-                        name=spec.name,
-                        url=spec.url,
-                        group=spec.group,
-                        critical=spec.critical,
-                        ok=False,
-                        error=_short_error(exc),
-                    ),
-                )
-            )
-
-    for index, spec in enumerate(specs):
-        threading.Thread(target=work, args=(index, spec), daemon=True).start()
-
-    deadline = time.monotonic() + timeout * 1.6 + 1.0
-    while len(results) < len(specs) and time.monotonic() < deadline:
-        try:
-            index, result = output.get(timeout=0.2)
-            results[index] = result
-        except queue.Empty:
-            continue
-
-    for index, spec in enumerate(specs):
-        if index not in results:
-            results[index] = ProbeResult(
-                name=spec.name,
-                url=spec.url,
-                group=spec.group,
-                critical=spec.critical,
-                ok=False,
-                error="таймаут",
-            )
-    return [results[index] for index in range(len(specs))]
+            results[index] = _safe(index, spec, None, _short_error(exc))
+    for future in pending:
+        index = futures[future]
+        spec = specs[index]
+        future.cancel()
+        results[index] = _safe(index, spec, None, "таймаут проверки")
+    executor.shutdown(wait=False, cancel_futures=True)
+    return [results.get(index, _safe(index, specs[index], None, "проверка не выполнена")) for index in range(len(specs))]
 
 
 def check_targets(
@@ -680,15 +806,18 @@ def check_targets(
         if spec.url == VIDEO_CDN_TAG:
             return _video_cdn_probe(seconds)
         if spec.url == VIDEO_DATA_TAG:
-            ok, ms, error, _size = youtube_probe.check_download(seconds)
+            return _video_data_probe(seconds)
+        if spec.url == WS_GATEWAY_TAG:
+            result = discord_diag.check_gateway_ws(seconds)
             return ProbeResult(
-                name="YouTube Video Data",
-                url=VIDEO_DATA_TAG,
-                group="youtube",
-                critical=True,
-                ok=ok,
-                ms=ms,
-                error=error,
+                name=spec.name,
+                url=spec.url,
+                group=spec.group,
+                critical=spec.critical,
+                ok=result["state"] == HealthState.HEALTHY.value,
+                ms=result.get("ms"),
+                state=str(result["state"]),
+                error=str(result.get("error") or result.get("detail") or ""),
             )
         if spec.url.upper().startswith("PING:"):
             host = spec.url.split(":", 1)[1]
@@ -704,7 +833,9 @@ def check_targets(
     failed = [
         spec
         for spec, result in zip(specs, results)
-        if not result.ok and spec.url not in VIDEO_TAGS
+        if not result.ok
+        and spec.url not in VIDEO_TAGS
+        and result.state != HealthState.UNKNOWN.value
     ]
     if failed:
         retried = _run_parallel(failed, timeout, runner)
