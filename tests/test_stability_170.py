@@ -42,22 +42,34 @@ def test_health_combine_states() -> None:
 
 def test_skipped_probe_is_not_success() -> None:
     result = probes.ProbeResult(
-        "YouTube Video CDN", probes.VIDEO_CDN_TAG, "youtube", True,
-        False, state=HealthState.UNKNOWN.value, error="CDN не определён",
+        "Discord API", "https://discord.com/api/v10/gateway", "discord", True,
+        False, state=HealthState.UNKNOWN.value, error="проверка пропущена",
     )
     assert not result.ok
     assert result.state == "unknown"
     rep = _report(
         [
-            probes.ProbeResult("Discord API", "u", "discord", True, True),
-            probes.ProbeResult("YouTube", "u", "youtube", True, True),
             result,
+            probes.ProbeResult("YouTube", "u", "youtube", True, True),
         ]
     )
-    assert rep.succeeded == 2
-    assert rep.total == 3
-    assert len(rep.known) == 2  # unknown исключён из знаменателя
-    assert rep.ok(0.7) is False  # пропущенная критичная проверка — не успех
+    assert rep.succeeded == 1
+    assert rep.total == 2
+    assert len(rep.known) == 1  # unknown исключён из знаменателя
+    assert rep.ok(0.6) is False  # пропущенная критичная проверка — не успех
+    # ошибка получения ссылки yt-dlp/CDN не валит рабочую стратегию
+    yt_unknown = _report(
+        [
+            probes.ProbeResult("Discord API", "u", "discord", True, True),
+            probes.ProbeResult("YouTube", "u", "youtube", True, True),
+            probes.ProbeResult(
+                "YouTube Video Data", probes.VIDEO_DATA_TAG, "youtube", True, False,
+                state=HealthState.UNKNOWN.value, error="yt-dlp: Sign in required",
+            ),
+        ]
+    )
+    assert yt_unknown.ok(0.6) is True
+    assert yt_unknown.succeeded == 2  # пропуск не засчитан успехом
 
 
 def test_youtube_ytdlp_error_is_unknown_not_failure(monkeypatch) -> None:

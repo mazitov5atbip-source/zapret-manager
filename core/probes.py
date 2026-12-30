@@ -189,13 +189,18 @@ class Report:
         raw = self.success_rate * 1000 - min(avg, 3000) * 0.25
         return max(0, int(round(raw)))
 
-    def ok(self, min_rate: float = 0.7) -> bool:
+    def ok(self, min_rate: float = 0.6) -> bool:
         known = self.known
         if not known:
             return False
-        # Пропущенная/неизвестная критичная проверка не считается успехом.
+        # Пропущенная критичная проверка — не успех, но ошибка вспомогательного
+        # определения ссылки/CDN (yt-dlp) не должна валить рабочую стратегию:
+        # такие UNKNOWN исключаются из знаменателя и не запускают перебор.
+        video_meta = ("YouTube Video CDN", "YouTube Video Data")
         if any(
-            item.critical and item.state == HealthState.UNKNOWN.value
+            item.critical
+            and item.state == HealthState.UNKNOWN.value
+            and item.name not in video_meta
             for item in self.results
         ):
             return False
